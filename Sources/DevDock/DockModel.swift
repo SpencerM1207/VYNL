@@ -79,6 +79,13 @@ final class DockModel: ObservableObject {
         didSet { UserDefaults.standard.set(transcribesLyrics, forKey: Keys.transcribesLyrics) }
     }
 
+    /// On Default (no EQ), animate the spectrum from an unmuted listening tap. Until it's set,
+    /// it follows whether system audio permission is known to work, so it never causes a
+    /// surprise permission prompt.
+    @Published var spectrumInDefault: Bool {
+        didSet { UserDefaults.standard.set(spectrumInDefault, forKey: Keys.spectrumInDefault) }
+    }
+
     init() {
         let defaults = UserDefaults.standard
         isPinned = defaults.bool(forKey: Keys.isPinned)
@@ -86,6 +93,8 @@ final class DockModel: ObservableObject {
         lyricsSide = defaults.string(forKey: Keys.lyricsSide).flatMap(LyricsSide.init(rawValue:)) ?? .right
         transcribesLyrics = defaults.object(forKey: Keys.transcribesLyrics) as? Bool ?? true
         musicService = defaults.string(forKey: Keys.musicService).flatMap(MusicService.init(rawValue:)) ?? .soundCloud
+        spectrumInDefault = defaults.object(forKey: Keys.spectrumInDefault) as? Bool
+            ?? defaults.bool(forKey: Keys.eqHasHeardAudio)
     }
 
     /// Starts or ends one hold. Starting a hold cancels a pending delayed release of it.
@@ -127,5 +136,8 @@ final class DockModel: ObservableObject {
         static let lyricsSide = "lyricsSide"
         static let transcribesLyrics = "transcribesLyrics"
         static let musicService = "musicService"
+        static let spectrumInDefault = "spectrumInDefault"
+        /// Written by EQController once the EQ has heard audio (permission works).
+        static let eqHasHeardAudio = "eqHasHeardAudio"
     }
 }

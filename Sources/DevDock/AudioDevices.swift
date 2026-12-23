@@ -84,6 +84,51 @@ enum AudioDevices {
         return status == 0 && object != unknown ? object : nil
     }
 
+    /// Whether any process other than VYNL is running audio output right now. A second opinion
+    /// for the EQ watchdog when Now Playing knows nothing. Walks the HAL's process list, so call it
+    /// rarely (the watchdog asks once a second at most).
+    static func anyOtherProcessRunningOutput() -> Bool {
+        var address = propertyAddress(kAudioHardwarePropertyProcessObjectList)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(system, &address, 0, nil, &size) == 0, size > 0 else { return false }
+        var processes = [AudioObjectID](repeating: unknown, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(system, &address, 0, nil, &size, &processes) == 0 else { return false }
+        let ownPID = getpid()
+        for process in processes {
+            var pidAddress = propertyAddress(kAudioProcessPropertyPID)
+            var pid: pid_t = 0
+            var pidSize = UInt32(MemoryLayout<pid_t>.size)
+            guard AudioObjectGetPropertyData(process, &pidAddress, 0, nil, &pidSize, &pid) == 0,
+                  pid != ownPID
+            else { continue }
+            var runningAddress = propertyAddress(kAudioProcessPropertyIsRunningOutput)
+            var running: UInt32 = 0
+            var runningSize = UInt32(MemoryLayout<UInt32>.size)
+            if AudioObjectGetPropertyData(process, &runningAddress, 0, nil, &runningSize, &running) == 0,
+               running != 0 {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// How many input streams a device has (a headset's mic, an interface's inputs). In an
+    /// aggregate built on the device, those buffers come before a tap's.
+    static func inputStreamCount(of device: AudioDeviceID) -> Int {
+        var address = propertyAddress(kAudioDevicePropertyStreams, scope: kAudioObjectPropertyScopeInput)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(device, &address, 0, nil, &size) == 0 else { return 0 }
+        return Int(size) / MemoryLayout<AudioStreamID>.size
+    }
+
+    /// Whether a device is still there (false once it's unplugged or switched off).
+    static func isAlive(_ device: AudioDeviceID) -> Bool {
+        var address = propertyAddress(kAudioDevicePropertyDeviceIsAlive)
+        var alive: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        return AudioObjectGetPropertyData(device, &address, 0, nil, &size, &alive) == 0 && alive != 0
+    }
+
     static func tapFormat(of tap: AudioObjectID) -> AudioStreamBasicDescription? {
         var address = propertyAddress(kAudioTapPropertyFormat)
         var format = AudioStreamBasicDescription()

@@ -4,14 +4,20 @@ import DevDockDSP
 import Foundation
 
 /// Listens to everything the Mac plays (except VYNL) without changing what you hear, for live
-/// transcription. A private, unmuted Core Audio process tap feeds the C capture ring; `read`
-/// drains it. Separate from the EQ's tap, which mutes the originals and replays them.
+/// transcription and the Default visualizer. A private, unmuted Core Audio process tap feeds the
+/// C capture ring; `read` drains it. Separate from the EQ's tap, which mutes the originals and
+/// replays them.
+///
+/// Every SystemAudioCapture that's started at the same time shares one tap (a `CaptureCore`), so
+/// transcription and the visualizer cost one tap between them. Only one of them may `read`; the
+/// others use `copyRecent`.
 ///
 /// Start and stop it on the main thread and read it from one other queue. Only the IO block
 /// runs on the audio queue. Needs the same System Audio Recording permission as the EQ.
-/// The aggregate is tied to the output device it started with, so `onNeedsRestart` fires (on
-/// the main thread) when that stops being right: the default output changes, the device dies
-/// or the sample rate changes. The owner rebuilds it with stop() and a fresh start().
+/// The tap is tied to the output device it started with, so `onNeedsRestart` fires (on the main
+/// thread) when that stops being right: the default output changes, the device dies or the
+/// sample rate changes. The owner rebuilds it with stop() and a fresh start(), which moves it to
+/// a new shared tap.
 final class SystemAudioCapture: @unchecked Sendable {
     enum CaptureError: LocalizedError {
         case noOutputDevice
@@ -40,8 +46,99 @@ final class SystemAudioCapture: @unchecked Sendable {
     /// Set before start(). Called on the main thread; may fire more than once for one change.
     var onNeedsRestart: (@MainActor () -> Void)?
 
+    var sampleRate: Double { core?.sampleRate ?? 48_000 }
+
+    private var core: CaptureCore?
+    /// Whether this client drains the ring with read(). At most one started client may.
+    private let reads: Bool
+
+    init(reads: Bool = true) {
+        self.reads = reads
+    }
+
+    deinit {
+        stop()
+    }
+
+    /// Joins the shared tap, building it if there isn't a current one.
+    func start() throws {
+        stop()
+        let core: CaptureCore
+        if let current = CaptureCore.current, !current.isStale {
+            core = current
+            if reads {
+                core.resetReader()
+            }
+        } else {
+            core = CaptureCore()
+            try core.start()
+            CaptureCore.current = core
+        }
+        core.clients.append(Weak(self))
+        self.core = core
+    }
+
+    /// Safe to call more than once. The shared tap goes away with its last client.
+    func stop() {
+        guard let core else { return }
+        self.core = nil
+        core.clients.removeAll { $0.value == nil || $0.value === self }
+        if core.clients.isEmpty {
+            core.stop()
+            if CaptureCore.current === core {
+                CaptureCore.current = nil
+            }
+        }
+    }
+
+    /// Mono samples heard since the last call, oldest first, at `sampleRate`. One reader only.
+    func read(maxCount: Int) -> [Float] {
+        guard let capture = core?.capture, maxCount > 0 else { return [] }
+        var samples = [Float](repeating: 0, count: maxCount)
+        let count = samples.withUnsafeMutableBufferPointer { buffer in
+            dd_capture_read(capture, buffer.baseAddress, Int32(maxCount))
+        }
+        samples.removeLast(maxCount - Int(count))
+        return samples
+    }
+
+    /// Copies the newest `count` samples into `buffer` without consuming them. Returns how many
+    /// were copied.
+    func copyRecent(into buffer: UnsafeMutablePointer<Float>, count: Int) -> Int {
+        guard let capture = core?.capture, count > 0 else { return 0 }
+        return Int(dd_capture_copy_recent(capture, buffer, Int32(count)))
+    }
+
+    /// False until any sound has arrived; stays false without System Audio Recording permission.
+    var hasHeardAudio: Bool {
+        guard let capture = core?.capture else { return false }
+        return dd_capture_has_heard_audio(capture) != 0
+    }
+
+    fileprivate func needsRestart() {
+        MainActor.assumeIsolated {
+            onNeedsRestart?()
+        }
+    }
+}
+
+private struct Weak {
+    weak var value: SystemAudioCapture?
+    init(_ value: SystemAudioCapture) { self.value = value }
+}
+
+/// One unmuted tap plus its aggregate device and capture ring, shared by every started
+/// SystemAudioCapture. Main thread only, except the IO block.
+private final class CaptureCore {
+    /// The tap new clients join. Replaced once it goes stale.
+    static var current: CaptureCore?
+
+    var clients: [Weak] = []
+    /// Set once the output device changed, died or changed rate. Clients are told to restart,
+    /// and restarts build a fresh core instead of joining this one.
+    private(set) var isStale = false
     private(set) var sampleRate: Double = 48_000
-    private var capture: OpaquePointer?
+    private(set) var capture: OpaquePointer?
     private var tapID = AudioDevices.unknown
     private var aggregateID = AudioDevices.unknown
     private var outputDeviceID = AudioDevices.unknown
@@ -69,6 +166,12 @@ final class SystemAudioCapture: @unchecked Sendable {
         }
     }
 
+    /// A client joining late starts reading from now, not from audio heard before it came.
+    func resetReader() {
+        guard let capture else { return }
+        dd_capture_skip_to_end(capture)
+    }
+
     /// Safe to call more than once.
     func stop() {
         removeListeners()
@@ -94,26 +197,10 @@ final class SystemAudioCapture: @unchecked Sendable {
         outputDeviceID = AudioDevices.unknown
     }
 
-    /// Mono samples heard since the last call, oldest first, at `sampleRate`.
-    func read(maxCount: Int) -> [Float] {
-        guard let capture, maxCount > 0 else { return [] }
-        var samples = [Float](repeating: 0, count: maxCount)
-        let count = samples.withUnsafeMutableBufferPointer { buffer in
-            dd_capture_read(capture, buffer.baseAddress, Int32(maxCount))
-        }
-        samples.removeLast(maxCount - Int(count))
-        return samples
-    }
-
-    /// False until any sound has arrived; stays false without System Audio Recording permission.
-    var hasHeardAudio: Bool {
-        guard let capture else { return false }
-        return dd_capture_has_heard_audio(capture) != 0
-    }
-
     // MARK: - Private
 
     private func build() throws {
+        typealias CaptureError = SystemAudioCapture.CaptureError
         guard let outputDevice = AudioDevices.defaultOutputDevice(),
               let outputUID = AudioDevices.uid(of: outputDevice)
         else { throw CaptureError.noOutputDevice }
@@ -167,8 +254,14 @@ final class SystemAudioCapture: @unchecked Sendable {
         guard let buffer = dd_capture_create() else { throw CaptureError.buffer }
         capture = buffer
 
+        // The speakers' own inputs (a headset mic) come first in the aggregate; the tap after.
+        let firstTapBuffer = Int32(AudioDevices.inputStreamCount(of: outputDevice))
+        NSLog("VYNL: listen tap buffer index %d", firstTapBuffer)
+
         var procID: AudioDeviceIOProcID?
-        status = AudioDeviceCreateIOProcIDWithBlock(&procID, aggregate, ioQueue, Self.makeIOBlock(buffer))
+        status = AudioDeviceCreateIOProcIDWithBlock(
+            &procID, aggregate, ioQueue, Self.makeIOBlock(buffer, firstTapBuffer: firstTapBuffer)
+        )
         guard status == 0, let procID else { throw CaptureError.createIOProc(status) }
         ioProcID = procID
 
@@ -186,9 +279,13 @@ final class SystemAudioCapture: @unchecked Sendable {
     private func addListener(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector) {
         var address = AudioDevices.propertyAddress(selector)
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            MainActor.assumeIsolated {
-                guard let self, self.needsRestart(for: selector) else { return }
-                self.onNeedsRestart?()
+            guard let self, self.needsRestart(for: selector) else { return }
+            self.isStale = true
+            if CaptureCore.current === self {
+                CaptureCore.current = nil
+            }
+            for client in self.clients {
+                client.value?.needsRestart()
             }
         }
         let status = AudioObjectAddPropertyListenerBlock(object, &address, DispatchQueue.main, block)
@@ -213,11 +310,7 @@ final class SystemAudioCapture: @unchecked Sendable {
         case kAudioHardwarePropertyDefaultOutputDevice:
             return AudioDevices.defaultOutputDevice() != outputDeviceID
         case kAudioDevicePropertyDeviceIsAlive:
-            var address = AudioDevices.propertyAddress(kAudioDevicePropertyDeviceIsAlive)
-            var alive: UInt32 = 1
-            var size = UInt32(MemoryLayout<UInt32>.size)
-            let status = AudioObjectGetPropertyData(outputDeviceID, &address, 0, nil, &size, &alive)
-            return status != 0 || alive == 0
+            return !AudioDevices.isAlive(outputDeviceID)
         case kAudioDevicePropertyNominalSampleRate:
             guard let rate = AudioDevices.nominalSampleRate(of: aggregateID) else { return true }
             return rate != sampleRate
@@ -228,9 +321,69 @@ final class SystemAudioCapture: @unchecked Sendable {
 
     /// Built in a static, nonisolated context so the block carries no actor isolation:
     /// it runs on the real-time audio queue and only calls into C.
-    private static func makeIOBlock(_ capture: OpaquePointer) -> AudioDeviceIOBlock {
+    private static func makeIOBlock(_ capture: OpaquePointer, firstTapBuffer: Int32) -> AudioDeviceIOBlock {
         return { _, inputData, _, outputData, _ in
-            dd_capture_write(capture, inputData, outputData)
+            dd_capture_write(capture, inputData, firstTapBuffer, outputData)
         }
+    }
+}
+
+/// The Default visualizer's hold on the shared listening tap: acquire while the spectrum should
+/// animate without the EQ, release when it shouldn't. Rebuilds the tap after device changes.
+/// Main thread only.
+final class SharedSystemCapture {
+    static let shared = SharedSystemCapture()
+
+    private var capture: SystemAudioCapture?
+    private var users = 0
+    private var restartWork: DispatchWorkItem?
+
+    /// The capture while at least one user holds it and it started; nil otherwise.
+    var current: SystemAudioCapture? { capture }
+
+    /// Returns false if the tap couldn't start (the hold still counts; release it as usual).
+    @discardableResult
+    func acquire() -> Bool {
+        users += 1
+        if capture == nil {
+            start()
+        }
+        return capture != nil
+    }
+
+    func release() {
+        guard users > 0 else { return }
+        users -= 1
+        guard users == 0 else { return }
+        restartWork?.cancel()
+        restartWork = nil
+        capture?.stop()
+        capture = nil
+    }
+
+    private func start() {
+        let capture = SystemAudioCapture(reads: false)
+        capture.onNeedsRestart = { [weak self] in
+            self?.scheduleRestart()
+        }
+        do {
+            try capture.start()
+            self.capture = capture
+        } catch {
+            NSLog("VYNL: visualizer couldn't listen: %@", error.localizedDescription)
+        }
+    }
+
+    private func scheduleRestart() {
+        restartWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.users > 0 else { return }
+            self.restartWork = nil
+            self.capture?.stop()
+            self.capture = nil
+            self.start()
+        }
+        restartWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
     }
 }

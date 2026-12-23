@@ -31,7 +31,7 @@ final class PlayerStore {
         spectrum = SpectrumAnalyzer(eq: eq)
         lyrics = LyricsController(nowPlaying: nowPlaying)
         eq.isMusicPlaying = { [weak nowPlaying] in
-            nowPlaying?.info?.isPlaying ?? false
+            nowPlaying?.isAnythingPlaying ?? false
         }
     }
 
@@ -68,10 +68,21 @@ final class PlayerStore {
         lyrics.start(dock: dock)
         nowPlaying.start()
         eq.start()
-        // The spectrum only runs while the Now Playing tab is open and the EQ engine is running.
-        Publishers.CombineLatest3(dock.$isExpanded, dock.$mode, eq.$isRunning)
-            .sink { [weak self] expanded, mode, running in
-                self?.spectrum.setActive(expanded && mode == .player && running)
+        // The spectrum only runs while the Now Playing tab is open, from the EQ engine while it
+        // runs, or on Default from the shared listening tap if that's turned on.
+        let visible = Publishers.CombineLatest(dock.$isExpanded, dock.$mode)
+            .map { expanded, mode in expanded && mode == .player }
+        let defaultVisualizer = Publishers.CombineLatest(eq.$preset, dock.$spectrumInDefault)
+            .map { preset, enabled in preset.isBypass && enabled }
+        Publishers.CombineLatest3(visible, eq.$isRunning, defaultVisualizer)
+            .map { visible, running, visualizer -> SpectrumAnalyzer.Source in
+                guard visible else { return .none }
+                if running { return .equalizer }
+                return visualizer ? .system : .none
+            }
+            .removeDuplicates()
+            .sink { [weak self] source in
+                self?.spectrum.setSource(source)
             }
             .store(in: &cancellables)
     }

@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// Motion for the EQ. Presets and resets spring (knobs overshoot a little, then settle);
@@ -8,44 +9,63 @@ enum EQMotion {
     static let grab = Animation.spring(response: 0.28, dampingFraction: 0.5)
 }
 
-/// Shared measurements for the knobs and the curve. A plain enum (not a View) so the curve
-/// shape's path(in:), which isn't main-actor isolated, can use it.
+/// Shared measurements for the knobs, the curve and the spectrum. A plain enum (not a View) so
+/// the shapes' path(in:), which isn't main-actor isolated, can use it.
 enum EQGeometry {
     static let knobSize: CGFloat = 12
+    /// The lowest slider's centre frequency. The axis runs half a band past each end.
+    static let firstCentre: Double = 31.25
+    static let octaves: Double = 10
 
     /// Distance from the 0 dB line to a knob's center at full boost.
     static func usableHalfHeight(for height: CGFloat) -> CGFloat {
         max(height / 2 - knobSize / 2 - 2, 1)
     }
 
-    /// The glowing line through the knobs: a Catmull-Rom spline drawn as Bezier curves.
-    static func curvePath(gains: [Double], maxGain: Double, size: CGSize) -> Path {
-        guard !gains.isEmpty, maxGain > 0 else { return Path() }
-        let count = CGFloat(gains.count)
-        let usable = usableHalfHeight(for: size.height)
-        var points = gains.enumerated().map { item in
-            CGPoint(
-                x: (CGFloat(item.offset) + 0.5) / count * size.width,
-                y: size.height / 2 - CGFloat(item.element / maxGain) * usable
-            )
-        }
-        guard let first = points.first, let last = points.last else { return Path() }
-        points.insert(CGPoint(x: 0, y: first.y), at: 0)
-        points.append(CGPoint(x: size.width, y: last.y))
+    /// The shared log axis: slider k (at 31.25 Hz * 2^k) sits at (k + 0.5) / 10 of the width.
+    static func x(_ frequency: Double, width: CGFloat) -> CGFloat {
+        CGFloat((log2(frequency / firstCentre) + 0.5) / octaves) * width
+    }
 
+    static func y(_ decibels: Double, maxGain: Double, height: CGFloat) -> CGFloat {
+        height / 2 - CGFloat(decibels / maxGain) * usableHalfHeight(for: height)
+    }
+
+    /// A line through every (frequency, dB) point.
+    static func curvePath(values: [Double], frequencies: [Double], maxGain: Double, size: CGSize) -> Path {
+        let count = min(values.count, frequencies.count)
+        guard count > 1, maxGain > 0 else { return Path() }
         var path = Path()
-        path.move(to: points[0])
-        for i in 0..<(points.count - 1) {
-            let p0 = points[max(i - 1, 0)]
-            let p1 = points[i]
-            let p2 = points[i + 1]
-            let p3 = points[min(i + 2, points.count - 1)]
-            let control1 = CGPoint(x: p1.x + (p2.x - p0.x) / 6, y: p1.y + (p2.y - p0.y) / 6)
-            let control2 = CGPoint(x: p2.x - (p3.x - p1.x) / 6, y: p2.y - (p3.y - p1.y) / 6)
-            path.addCurve(to: p2, control1: control1, control2: control2)
+        for i in 0..<count {
+            let point = CGPoint(
+                x: x(frequencies[i], width: size.width),
+                y: y(values[i], maxGain: maxGain, height: size.height)
+            )
+            if i == 0 {
+                path.move(to: point)
+            } else {
+                path.addLine(to: point)
+            }
         }
         return path
     }
+
+    /// "+3.4", "−2.0", "0.0" (a real minus sign).
+    static func formatDecibels(_ value: Float) -> String {
+        let rounded = (value * 10).rounded() / 10
+        if rounded == 0 { return "0.0" }
+        return String(format: "%+.1f", rounded).replacingOccurrences(of: "-", with: "\u{2212}")
+    }
+}
+
+/// The few colors the EQ needs beyond the accent and text. Kept in one place so they can move to
+/// the theme's own tokens (onAccent, surface, warning) in one edit.
+private extension DevDockTheme {
+    /// Text and marks drawn on an accent fill.
+    var eqOnAccent: Color { Color.black }
+    /// A faint wash of the text color for tracks, grid lines and idle buttons.
+    func eqSurface(_ opacity: Double) -> Color { Color.white.opacity(opacity) }
+    var eqWarning: Color { Color.orange }
 }
 
 /// The EQ block: header with the on/off switch, the band graph, preset buttons, status line.
@@ -71,17 +91,33 @@ struct EQSection: View {
                     .foregroundStyle(theme.accent)
                     .contentTransition(.opacity)
                 Spacer()
+                if eq.preampDB < -0.05 && !eq.preset.isBypass {
+                    Text("Preamp \(EQGeometry.formatDecibels(eq.preampDB)) dB")
+                        .font(theme.mono(9))
+                        .foregroundStyle(theme.textSecondary)
+                        .help("VYNL lowers the level by the curve's peak so boosts don't clip")
+                }
                 Toggle("Equalizer", isOn: Binding(get: { eq.isEnabled }, set: { eq.setEnabled($0) }))
                     .toggleStyle(.switch)
                     .controlSize(.mini)
                     .labelsHidden()
                     .tint(theme.accent)
-                    .help(eq.isEnabled ? "On: all system audio runs through the EQ" : "Off: audio plays normally")
+                    .help(eq.isEnabled ? "On: all system audio runs through the EQ" : "Off: your Mac's own sound")
             }
 
             EQGraph(eq: eq, spectrum: spectrum)
                 .frame(height: 128)
                 .opacity(eq.isEnabled ? 1 : 0.55)
+                .overlay {
+                    if eq.preset.isBypass {
+                        Text("Default: your Mac's own sound. Pick a preset to use the EQ.")
+                            .font(theme.font(10))
+                            .foregroundStyle(theme.textSecondary)
+                            .multilineTextAlignment(.center)
+                            .offset(y: -30)
+                            .allowsHitTesting(false)
+                    }
+                }
 
             LazyVGrid(columns: columns, spacing: 6) {
                 ForEach(EQPreset.buttons) { preset in
@@ -96,10 +132,10 @@ struct EQSection: View {
                             .font(theme.font(10, .semibold))
                             .frame(maxWidth: .infinity)
                             .frame(height: 22)
-                            .foregroundStyle(selected ? Color.black : theme.textSecondary)
+                            .foregroundStyle(selected ? theme.eqOnAccent : theme.textSecondary)
                             .background(
                                 RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .fill(selected ? theme.accent : Color.white.opacity(0.05))
+                                    .fill(selected ? theme.accent : theme.eqSurface(0.05))
                             )
                             .contentShape(Rectangle())
                     }
@@ -110,14 +146,14 @@ struct EQSection: View {
             if let message = eq.statusMessage {
                 Text(message)
                     .font(theme.font(10))
-                    .foregroundStyle(Color.orange.opacity(0.9))
+                    .foregroundStyle(theme.eqWarning.opacity(0.9))
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
 }
 
-/// Ten draggable bands over a live spectrum, joined by a glowing curve.
+/// Draggable bands over a live spectrum, with the EQ's real response drawn through them.
 struct EQGraph: View {
     @Environment(\.theme) private var theme
     @ObservedObject var eq: EQController
@@ -132,29 +168,43 @@ struct EQGraph: View {
                         path.move(to: CGPoint(x: 0, y: size.height / 2))
                         path.addLine(to: CGPoint(x: size.width, y: size.height / 2))
                     }
-                    .stroke(Color.white.opacity(0.08), style: StrokeStyle(lineWidth: 1, dash: [3, 4]))
+                    .stroke(theme.eqSurface(0.08), style: StrokeStyle(lineWidth: 1, dash: [3, 4]))
 
                     SpectrumGlow(spectrum: spectrum)
 
-                    EQCurve(gains: eq.gains, maxGain: EQController.maxGain)
+                    EQCurve(
+                        values: eq.response,
+                        frequencies: EQController.responseFrequencies,
+                        maxGain: EQController.maxGain
+                    )
 
                     HStack(spacing: 0) {
                         ForEach(0..<eq.gains.count, id: \.self) { band in
+                            let available = eq.availableBands.indices.contains(band) ? eq.availableBands[band] : true
                             EQBandSlider(
                                 value: eq.gains[band],
                                 maxGain: EQController.maxGain,
+                                label: EQController.labels.indices.contains(band) ? EQController.labels[band] : "",
                                 onChange: { eq.setGain($0, at: band) },
+                                onCommit: { eq.commitGains() },
                                 onReset: { eq.resetBand(band) }
                             )
                             .frame(maxWidth: .infinity)
+                            .opacity(available ? 1 : 0.35)
+                            .disabled(!available)
+                            .help(available ? "" : "Not available at this device's sample rate")
                         }
                     }
+                    // Default has nothing to adjust.
+                    .allowsHitTesting(!eq.preset.isBypass)
                 }
             }
             HStack(spacing: 0) {
-                ForEach(EQController.labels, id: \.self) { label in
-                    Text(label)
+                ForEach(Array(EQController.labels.enumerated()), id: \.offset) { item in
+                    let available = eq.availableBands.indices.contains(item.offset) ? eq.availableBands[item.offset] : true
+                    Text(item.element)
                         .frame(maxWidth: .infinity)
+                        .opacity(available ? 1 : 0.35)
                 }
             }
             .font(theme.mono(9, .medium))
@@ -163,22 +213,24 @@ struct EQGraph: View {
     }
 }
 
-/// Ten gains SwiftUI can interpolate, so the curve springs between presets in step with the knobs.
-struct AnimatableGains: VectorArithmetic {
+/// A vector SwiftUI can interpolate, so the curve springs between presets in step with the knobs.
+struct AnimatableVector: VectorArithmetic {
     var values: [Double]
 
-    static var zero: AnimatableGains { AnimatableGains(values: []) }
+    static var zero: AnimatableVector { AnimatableVector(values: []) }
 
-    static func + (lhs: AnimatableGains, rhs: AnimatableGains) -> AnimatableGains {
+    static func + (lhs: AnimatableVector, rhs: AnimatableVector) -> AnimatableVector {
         combine(lhs, rhs, +)
     }
 
-    static func - (lhs: AnimatableGains, rhs: AnimatableGains) -> AnimatableGains {
+    static func - (lhs: AnimatableVector, rhs: AnimatableVector) -> AnimatableVector {
         combine(lhs, rhs, -)
     }
 
     mutating func scale(by rhs: Double) {
-        values = values.map { $0 * rhs }
+        for i in values.indices {
+            values[i] *= rhs
+        }
     }
 
     var magnitudeSquared: Double {
@@ -187,43 +239,49 @@ struct AnimatableGains: VectorArithmetic {
 
     /// Element-wise, treating a missing element as 0 (`zero` is empty).
     private static func combine(
-        _ lhs: AnimatableGains,
-        _ rhs: AnimatableGains,
+        _ lhs: AnimatableVector,
+        _ rhs: AnimatableVector,
         _ operation: (Double, Double) -> Double
-    ) -> AnimatableGains {
+    ) -> AnimatableVector {
         let count = max(lhs.values.count, rhs.values.count)
-        return AnimatableGains(values: (0..<count).map { index in
-            operation(
+        var result = [Double](repeating: 0, count: count)
+        for index in 0..<count {
+            result[index] = operation(
                 index < lhs.values.count ? lhs.values[index] : 0,
                 index < rhs.values.count ? rhs.values[index] : 0
             )
-        })
+        }
+        return AnimatableVector(values: result)
     }
 }
 
+/// The response as a line on the shared log axis.
 struct EQCurveShape: Shape {
-    var gains: AnimatableGains
+    var values: AnimatableVector
+    let frequencies: [Double]
     let maxGain: Double
 
-    var animatableData: AnimatableGains {
-        get { gains }
-        set { gains = newValue }
+    var animatableData: AnimatableVector {
+        get { values }
+        set { values = newValue }
     }
 
     func path(in rect: CGRect) -> Path {
-        EQGeometry.curvePath(gains: gains.values, maxGain: maxGain, size: rect.size)
+        EQGeometry.curvePath(values: values.values, frequencies: frequencies, maxGain: maxGain, size: rect.size)
     }
 }
 
-/// The glowing line through the knobs.
+/// The glowing line: what the filters really do, not a sketch through the knobs.
 struct EQCurve: View {
     @Environment(\.theme) private var theme
-    let gains: [Float]
+    let values: [Float]
+    let frequencies: [Double]
     let maxGain: Float
 
     var body: some View {
         let shape = EQCurveShape(
-            gains: AnimatableGains(values: gains.map { Double($0) }),
+            values: AnimatableVector(values: values.map { Double($0) }),
+            frequencies: frequencies,
             maxGain: Double(maxGain)
         )
         ZStack {
@@ -244,14 +302,19 @@ struct SpectrumGlow: View {
 
     var body: some View {
         Canvas { context, size in
-            let levels = spectrum.levels
+            let levels = spectrum.frame.levels
             guard levels.count > 1 else { return }
-            let step = size.width / CGFloat(levels.count - 1)
+            let count = CGFloat(levels.count)
+            func y(_ level: Float) -> CGFloat {
+                size.height - CGFloat(level) * size.height * 0.9
+            }
             var path = Path()
             path.move(to: CGPoint(x: 0, y: size.height))
+            path.addLine(to: CGPoint(x: 0, y: y(levels[0])))
             for (index, level) in levels.enumerated() {
-                path.addLine(to: CGPoint(x: CGFloat(index) * step, y: size.height - CGFloat(level) * size.height * 0.9))
+                path.addLine(to: CGPoint(x: (CGFloat(index) + 0.5) / count * size.width, y: y(level)))
             }
+            path.addLine(to: CGPoint(x: size.width, y: y(levels[levels.count - 1])))
             path.addLine(to: CGPoint(x: size.width, y: size.height))
             path.closeSubpath()
             let gradient = Gradient(colors: [theme.accent.opacity(0.35), theme.accent.opacity(0.02)])
@@ -265,17 +328,36 @@ struct SpectrumGlow: View {
     }
 }
 
-/// One vertical band: drag to set (half-dB steps), double-click to spring back to 0 dB.
-/// While held, the knob swells and a halo blooms around it; on release it bounces back.
+/// One vertical band. Grab the knob to drag it from where it is, or press anywhere else on the
+/// track to jump there. 0.1 dB steps with a soft detent at 0; hold Option for fine control (1/5
+/// speed, no detent). Double-click springs back to 0 dB. While held, the knob swells and a halo
+/// blooms around it; on release it bounces back.
 struct EQBandSlider: View {
     @Environment(\.theme) private var theme
     let value: Float
     let maxGain: Float
+    let label: String
     let onChange: (Float) -> Void
+    let onCommit: () -> Void
     let onReset: () -> Void
 
     @State private var isDragging = false
+    @State private var isHovering = false
+    @State private var anchor: DragAnchor?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    /// Where a drag is measured from. Re-anchored when Option changes mid-drag, so the knob
+    /// doesn't jump.
+    private struct DragAnchor {
+        var y: CGFloat
+        var value: Float
+        var fine: Bool
+    }
+
+    /// Pressing this close to the knob grabs it instead of jumping.
+    private static let grabRadius: CGFloat = 10
+    private static let fineFactor: Float = 0.2
+    private static let detent: Float = 0.3
 
     var body: some View {
         GeometryReader { geometry in
@@ -286,7 +368,7 @@ struct EQBandSlider: View {
             let centerX = geometry.size.width / 2
             ZStack {
                 Capsule()
-                    .fill(Color.white.opacity(0.08))
+                    .fill(theme.eqSurface(0.08))
                     .frame(width: 3, height: height)
                     .position(x: centerX, y: middle)
                 // Fill from 0 dB to the value.
@@ -296,20 +378,27 @@ struct EQBandSlider: View {
                     .position(x: centerX, y: (y + middle) / 2)
                 knob
                     .position(x: centerX, y: y)
+                if isDragging || isHovering {
+                    Text(EQGeometry.formatDecibels(value))
+                        .font(theme.mono(9, .semibold))
+                        .foregroundStyle(theme.textPrimary)
+                        .fixedSize()
+                        .position(x: centerX, y: y - 16 < 6 ? y + 16 : y - 16)
+                        .allowsHitTesting(false)
+                }
             }
             .frame(width: geometry.size.width, height: height)
             .contentShape(Rectangle())
+            .onHover { isHovering = $0 }
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { drag in
-                        if !isDragging {
-                            isDragging = true
-                        }
-                        let raw = Float((middle - drag.location.y) / usable) * maxGain
-                        onChange((raw * 2).rounded() / 2)
+                        dragChanged(drag, middle: middle, usable: usable, knobY: y)
                     }
                     .onEnded { _ in
+                        anchor = nil
                         isDragging = false
+                        onCommit()
                     }
             )
             .simultaneousGesture(
@@ -320,6 +409,52 @@ struct EQBandSlider: View {
                 }
             )
         }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(label) band")
+        .accessibilityValue("\(String(format: "%.1f", value)) dB")
+        .accessibilityAdjustableAction { direction in
+            switch direction {
+            case .increment: onChange(min(value + 0.5, maxGain))
+            case .decrement: onChange(max(value - 0.5, -maxGain))
+            @unknown default: return
+            }
+            onCommit()
+        }
+    }
+
+    private func dragChanged(_ drag: DragGesture.Value, middle: CGFloat, usable: CGFloat, knobY: CGFloat) {
+        if !isDragging {
+            isDragging = true
+        }
+        let fine = NSEvent.modifierFlags.contains(.option)
+        if anchor == nil {
+            let startY = drag.startLocation.y
+            if abs(startY - knobY) <= Self.grabRadius {
+                anchor = DragAnchor(y: startY, value: value, fine: fine)
+            } else {
+                // Jump to the pointer, then drag from there.
+                let jumped = snapped(Float((middle - startY) / usable) * maxGain, fine: fine)
+                anchor = DragAnchor(y: startY, value: jumped, fine: fine)
+                onChange(jumped)
+            }
+        }
+        guard var current = anchor else { return }
+        if current.fine != fine {
+            current = DragAnchor(y: drag.location.y, value: value, fine: fine)
+            anchor = current
+        }
+        let speed: Float = fine ? Self.fineFactor : 1
+        let delta = Float((current.y - drag.location.y) / usable) * maxGain * speed
+        onChange(snapped(current.value + delta, fine: fine))
+    }
+
+    /// 0.1 dB steps, clamped; outside fine mode, a soft detent pulls small values to 0.
+    private func snapped(_ raw: Float, fine: Bool) -> Float {
+        var v = (raw * 10).rounded() / 10
+        if !fine && abs(v) < Self.detent {
+            v = 0
+        }
+        return min(max(v, -maxGain), maxGain)
     }
 
     /// The `.animation` sits below `.position` (applied by the caller), so only the swell and

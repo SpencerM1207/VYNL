@@ -56,6 +56,22 @@ struct AppearanceView: View {
                         .foregroundStyle(theme.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                         .padding(.leading, 78)
+                    row("Spectrum") {
+                        Toggle("Live spectrum on Default", isOn: $dock.spectrumInDefault)
+                            .toggleStyle(.switch)
+                            .controlSize(.mini)
+                            .labelsHidden()
+                            .tint(theme.accent)
+                        Text("Live spectrum on Default")
+                            .font(theme.font(11))
+                            .foregroundStyle(theme.textSecondary)
+                        Spacer()
+                    }
+                    Text("Listens to your Mac's sound to animate the EQ. Doesn't change what you hear.")
+                        .font(theme.font(10))
+                        .foregroundStyle(theme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.leading, 78)
                 }
 
                 section("Lyrics") {
