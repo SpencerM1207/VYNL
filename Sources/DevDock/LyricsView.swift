@@ -503,16 +503,28 @@ private struct TranscriptView: View {
             }
             .padding(.horizontal, 12)
         case .listening:
-            listening
+            listening(paused: false)
+        case .paused:
+            if transcriber.lines.isEmpty {
+                LyricsMessage(
+                    symbol: "pause",
+                    title: "Not on LRCLIB",
+                    detail: "VYNL will write down what it hears when the music plays."
+                )
+            } else {
+                listening(paused: true)
+            }
         }
     }
 
-    private var listening: some View {
+    private func listening(paused: Bool) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Image(systemName: "waveform")
+                Image(systemName: paused ? "pause" : "waveform")
                     .foregroundStyle(theme.accent)
-                Text("Not on LRCLIB, so VYNL is writing down what it hears. Expect mistakes.")
+                Text(paused
+                    ? "Paused. VYNL carries on writing down what it hears when the music plays."
+                    : "Not on LRCLIB, so VYNL is writing down what it hears. Expect mistakes.")
                     .foregroundStyle(theme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
             }

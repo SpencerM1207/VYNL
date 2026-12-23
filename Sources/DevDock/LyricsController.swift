@@ -367,10 +367,14 @@ final class LyricsController: ObservableObject {
     }
 
     /// Listens only while the column shows a song LRCLIB doesn't have and music is playing.
-    /// Pausing stops it; resuming starts again with the lines heard so far.
+    /// Pausing stops it but keeps the lines heard so far on screen; resuming carries on from them.
     private func updateTranscription() {
-        if transcribesMissingLyrics, isVisible, isPlaying, status == .notFound, let identity = loadedIdentity {
-            transcriber.start(songID: identity)
+        if transcribesMissingLyrics, isVisible, status == .notFound, let identity = loadedIdentity {
+            if isPlaying {
+                transcriber.start(songID: identity)
+            } else {
+                transcriber.pause(songID: identity)
+            }
         } else {
             transcriber.stop()
         }

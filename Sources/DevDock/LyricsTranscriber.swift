@@ -27,6 +27,8 @@ final class LyricsTranscriber: ObservableObject {
         case idle
         case preparing(String)
         case listening
+        /// The music is paused: not listening, but this song's lines so far stay on screen.
+        case paused
         case unavailable(String)
     }
 
@@ -40,6 +42,8 @@ final class LyricsTranscriber: ObservableObject {
     private static let maxLines = 200
 
     private var songID: String?
+    /// The song whose lines show while paused.
+    private var pausedSongID: String?
     /// A TranscriptionSession on macOS 26 and later.
     private var session: AnyObject?
     private var saved: [String: [String]] = [:]
@@ -66,10 +70,25 @@ final class LyricsTranscriber: ObservableObject {
         session.start()
     }
 
+    /// Stops listening while the music is paused but keeps this song's lines on screen.
+    /// Starting again (resume) carries on from them.
+    func pause(songID: String) {
+        guard #available(macOS 26.0, *) else {
+            stop()
+            return
+        }
+        if state == .paused, pausedSongID == songID { return }
+        stop()
+        pausedSongID = songID
+        lines = saved[songID] ?? []
+        state = .paused
+    }
+
     func stop() {
         if let songID {
             remember(lines, for: songID)
         }
+        pausedSongID = nil
         if #available(macOS 26.0, *), let session = session as? TranscriptionSession {
             session.stop()
         }
