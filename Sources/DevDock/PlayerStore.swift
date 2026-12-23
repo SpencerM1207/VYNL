@@ -18,7 +18,8 @@ final class PlayerStore {
     let lyrics: LyricsController
 
     private var cancellables = Set<AnyCancellable>()
-    private var openPopups: Set<String> = []
+    /// Bumped by every identifyOwnWebAudio call, so an older, slower probe can't overwrite a newer answer.
+    private var webProbeGeneration = 0
 
     init() {
         let output = OutputDeviceMonitor()
@@ -67,11 +68,10 @@ final class PlayerStore {
         lyrics.start(dock: dock)
         nowPlaying.start()
         eq.start()
-        // The spectrum only runs while the player is open and the EQ engine is running.
-        dock.$isExpanded
-            .combineLatest(eq.$isRunning)
-            .sink { [weak self] expanded, running in
-                self?.spectrum.setActive(expanded && running)
+        // The spectrum only runs while the Now Playing tab is open and the EQ engine is running.
+        Publishers.CombineLatest3(dock.$isExpanded, dock.$mode, eq.$isRunning)
+            .sink { [weak self] expanded, mode, running in
+                self?.spectrum.setActive(expanded && mode == .player && running)
             }
             .store(in: &cancellables)
     }
@@ -84,25 +84,34 @@ final class PlayerStore {
     // MARK: - Private
 
     private func popupChanged(_ site: String, open: Bool) {
-        if open {
-            openPopups.insert(site)
-        } else {
-            openPopups.remove(site)
-        }
-        dock.holdOpen = !openPopups.isEmpty
+        dock.setHold(.popup(site), open)
     }
 
     /// macOS reports all of VYNL's web audio under one name. Ask the two sites which one is
-    /// playing; if neither is (paused), keep the last answer.
+    /// playing. WebKit can lag the adapter, so if neither says so yet, ask again after 0.3 s and
+    /// 1 s before giving up and keeping the last answer. A newer call supersedes older ones.
     private func identifyOwnWebAudio() {
+        webProbeGeneration += 1
+        let generation = webProbeGeneration
         Task { [weak self] in
-            guard let self else { return }
-            let spotifyPlaying = await self.spotifyWeb.isPlaying()
-            let soundCloudPlaying = await self.soundCloudWeb.isPlaying()
-            if spotifyPlaying && !soundCloudPlaying {
-                self.nowPlaying.ownWebSource = .spotify
-            } else if soundCloudPlaying {
-                self.nowPlaying.ownWebSource = .soundCloud
+            for delay in [0.0, 0.3, 1.0] {
+                if delay > 0 {
+                    try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                }
+                guard let self, self.webProbeGeneration == generation else { return }
+                let spotifyPlaying = await self.spotifyWeb.isPlaying()
+                let soundCloudPlaying = await self.soundCloudWeb.isPlaying()
+                guard self.webProbeGeneration == generation else { return }
+                if spotifyPlaying && !soundCloudPlaying {
+                    self.nowPlaying.ownWebSource = .spotify
+                    return
+                } else if soundCloudPlaying {
+                    self.nowPlaying.ownWebSource = .soundCloud
+                    return
+                }
+                // Neither site is playing. If VYNL's own SoundCloud player is the only thing
+                // playing, it covers this case itself: leave ownWebSource alone.
+                if self.soundCloudPlayer.isPlaying { return }
             }
         }
     }

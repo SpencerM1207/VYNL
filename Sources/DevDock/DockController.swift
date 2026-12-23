@@ -27,6 +27,13 @@ final class DockController: NSObject {
     private var hotKey: GlobalHotKey?
     /// Watches clicks outside VYNL while the player is open, so clicking empty desktop closes it too.
     private var outsideClickMonitor: Any?
+    /// The player lost key status during the expand animation; re-checked when it finishes.
+    private var resignedWhileExpanding = false
+    /// The displays changed during an animation; re-placed when it finishes.
+    private var needsScreenRecheck = false
+    /// When a VYNL window other than the record and player (a sign-in popup) last closed while
+    /// it had the keyboard. Decides whether the player takes focus back.
+    private var popupClosedWhileKeyAt: Date?
     private var cancellables = Set<AnyCancellable>()
 
     init(store: PlayerStore) {
@@ -103,6 +110,14 @@ final class DockController: NSObject {
             name: NSApplication.didChangeScreenParametersNotification,
             object: nil
         )
+        // Notes whether a closing popup had the keyboard, so focus only comes back to the
+        // player when it was inside VYNL.
+        center.addObserver(
+            self,
+            selector: #selector(anyWindowWillClose(_:)),
+            name: NSWindow.willCloseNotification,
+            object: nil
+        )
 
         hotKey = GlobalHotKey(
             keyCode: GlobalHotKey.toggleKeyCode,
@@ -132,20 +147,28 @@ final class DockController: NSObject {
             .removeDuplicates()
             .sink { [weak self] _ in DispatchQueue.main.async { self?.resizeIfExpanded() } }
             .store(in: &cancellables)
-        // When a sign-in popup closes, hand keyboard focus back to the player.
+        // When the last hold ends: hand keyboard focus back to the player if it was inside VYNL
+        // (the eyedropper, or a popup that had the keyboard). Otherwise the player lost focus
+        // while held, so close it unless it's pinned or got the keyboard back (rule 6).
         store.dock.$holdOpen
             .removeDuplicates()
             .dropFirst()
             .filter { !$0 }
             .sink { [weak self] _ in
                 DispatchQueue.main.async {
-                    guard let self, self.phase == .expanded else { return }
-                    self.showPlayerOnCurrentSpace()
+                    guard let self, self.phase == .expanded, !self.store.dock.holdOpen else { return }
+                    let popupHadFocus = self.popupClosedWhileKeyAt.map { Date().timeIntervalSince($0) <= 1 } ?? false
+                    self.popupClosedWhileKeyAt = nil
+                    if self.store.dock.lastReleasedHold == .eyedropper || popupHadFocus {
+                        self.showPlayerOnCurrentSpace()
+                    } else if !self.store.dock.isPinned && !self.playerPanel.isKeyWindow {
+                        self.collapse()
+                    }
                 }
             }
             .store(in: &cancellables)
 
-        placeRecord()
+        placeRecord(onScreenUnderMouse: true)
         recordPanel.orderFrontRegardless()
     }
 
@@ -161,8 +184,16 @@ final class DockController: NSObject {
     }
 
     func expand() {
-        guard phase == .collapsed, let screen = recordScreen else { return }
+        guard phase == .collapsed else { return }
         phase = .expanding
+        resignedWhileExpanding = false
+        // A drag still in progress (hotkey or menu bar mid-drag) settles, without animating,
+        // before the player opens from the record's frame.
+        recordPanel.endDragIfNeeded()
+        guard let screen = recordScreen else {
+            phase = .collapsed
+            return
+        }
 
         let start = recordPanel.frame
         let end = DockGeometry.expandedFrame(anchoredTo: start, size: expandedSize, on: screen)
@@ -178,6 +209,16 @@ final class DockController: NSObject {
             self.phase = .expanded
             self.playerPanel.invalidateShadow()
             self.startWatchingOutsideClicks()
+            // Focus left during the animation and hasn't come back. Not collapsing merely
+            // because the panel isn't key yet: the menu bar's Show Player can delay key status.
+            if self.resignedWhileExpanding && !self.playerPanel.isKeyWindow
+                && !self.store.dock.isPinned && !self.store.dock.holdOpen {
+                self.resignedWhileExpanding = false
+                self.collapse()
+                return
+            }
+            self.resignedWhileExpanding = false
+            self.recheckScreensIfNeeded()
         }
     }
 
@@ -195,13 +236,14 @@ final class DockController: NSObject {
             self.recordPanel.orderFrontRegardless()
             self.store.dock.isExpanded = false
             self.phase = .collapsed
+            self.recheckScreensIfNeeded()
         }
     }
 
     /// Back to the default spot under the menu bar (top left, or top right with the `side` default).
     func resetRecordPosition() {
         RecordPosition.clear()
-        placeRecord(animated: phase == .collapsed)
+        placeRecord(animated: phase == .collapsed, onScreenUnderMouse: false)
     }
 
     // MARK: - Private
@@ -216,12 +258,14 @@ final class DockController: NSObject {
         DockGeometry.screen(containing: recordPanel.frame)
     }
 
-    /// The saved spot if its display is connected, otherwise the default corner.
-    private func placeRecord(animated: Bool = false) {
+    /// The saved spot if its display is connected, otherwise the default corner: of the display
+    /// under the mouse at launch, and of the record's current display (or the nearest connected
+    /// one) after that, so a display change doesn't move it to wherever the mouse is.
+    private func placeRecord(animated: Bool = false, onScreenUnderMouse: Bool) {
         let frame: NSRect
         if let saved = RecordPosition.savedFrame(size: DockGeometry.collapsedSize) {
             frame = saved
-        } else if let screen = DockGeometry.screenUnderMouse() {
+        } else if let screen = onScreenUnderMouse ? DockGeometry.screenUnderMouse() : recordScreen {
             frame = DockGeometry.collapsedFrame(on: screen)
         } else {
             return
@@ -238,8 +282,12 @@ final class DockController: NSObject {
         guard let screen = recordScreen else { return }
         let settled = DockGeometry.settledRecordFrame(recordPanel.frame, on: screen)
         RecordPosition.save(settled, on: screen)
-        if settled != recordPanel.frame {
+        guard settled != recordPanel.frame else { return }
+        if phase == .collapsed {
             animate(recordPanel, to: settled, alpha: 1, duration: 0.16) {}
+        } else {
+            // The record is hidden (the drag ended because it ordered out); just move it.
+            recordPanel.setFrame(settled, display: false)
         }
     }
 
@@ -312,8 +360,19 @@ final class DockController: NSObject {
     }
 
     @objc private func playerPanelDidResignKey(_ notification: Notification) {
+        if phase == .expanding {
+            resignedWhileExpanding = true
+            return
+        }
         guard phase == .expanded, !store.dock.isPinned, !store.dock.holdOpen else { return }
         collapse()
+    }
+
+    @objc private func anyWindowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow,
+              window !== recordPanel, window !== playerPanel,
+              window.isKeyWindow else { return }
+        popupClosedWhileKeyAt = Date()
     }
 
     @objc private func activeSpaceChanged(_ notification: Notification) {
@@ -324,9 +383,9 @@ final class DockController: NSObject {
     @objc private func screensChanged(_ notification: Notification) {
         switch phase {
         case .collapsed:
-            placeRecord()
+            placeRecord(onScreenUnderMouse: false)
         case .expanded:
-            placeRecord()
+            placeRecord(onScreenUnderMouse: false)
             guard let screen = recordScreen else { return }
             playerPanel.setFrame(
                 DockGeometry.expandedFrame(anchoredTo: recordPanel.frame, size: expandedSize, on: screen),
@@ -334,8 +393,16 @@ final class DockController: NSObject {
             )
             playerPanel.invalidateShadow()
         case .expanding, .collapsing:
-            break
+            // Mid-animation: handled when the animation finishes.
+            needsScreenRecheck = true
         }
+    }
+
+    /// Runs a display change that arrived during an animation, now that the phase has settled.
+    private func recheckScreensIfNeeded() {
+        guard needsScreenRecheck else { return }
+        needsScreenRecheck = false
+        screensChanged(Notification(name: NSApplication.didChangeScreenParametersNotification))
     }
 
     private func showContextMenu(for event: NSEvent) {

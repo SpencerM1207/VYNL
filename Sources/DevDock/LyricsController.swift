@@ -1,5 +1,7 @@
+import AppKit
 import Combine
 import Foundation
+import Network
 
 /// Finds lyrics for whatever's playing and follows along: `currentIndex` is the line being sung.
 /// Lyrics load only while the lyrics column is turned on, and the line timer runs only while the
@@ -45,6 +47,9 @@ final class LyricsController: ObservableObject {
     /// People tap a moment after a line starts.
     private static let tapReaction: TimeInterval = 0.35
     private static let offsetsKey = "lyricsOffsets"
+    /// After a failed lookup, ask again this long after each failure (then give up until the
+    /// network comes back, the Mac wakes, or the song changes).
+    private static let retryDelays: [TimeInterval] = [5, 15, 60]
 
     private let nowPlaying: NowPlayingService
     private var info: NowPlayingInfo?
@@ -57,6 +62,12 @@ final class LyricsController: ObservableObject {
     private var isVisible = false
     private var offsets: [String: Double]
     private var cancellables = Set<AnyCancellable>()
+    /// Automatic retries used for this song after failed lookups.
+    private var retryCount = 0
+    private var retryTask: Task<Void, Never>?
+    private let pathMonitor = NWPathMonitor()
+    private var networkSatisfied = true
+    private var wakeObserver: NSObjectProtocol?
 
     init(nowPlaying: NowPlayingService) {
         self.nowPlaying = nowPlaying
@@ -78,6 +89,22 @@ final class LyricsController: ObservableObject {
                 )
             }
             .store(in: &cancellables)
+
+        // Ask again as soon as the network comes back or the Mac wakes, if the lookup failed.
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            let satisfied = path.status == .satisfied
+            MainActor.assumeIsolated {
+                self?.networkChanged(satisfied: satisfied)
+            }
+        }
+        pathMonitor.start(queue: .main)
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.retryIfFailed()
+            }
+        }
     }
 
     /// The timed lines being followed: synced lyrics, or another version's once you've synced it.
@@ -130,6 +157,8 @@ final class LyricsController: ObservableObject {
     }
 
     func retry() {
+        retryTask?.cancel()
+        retryTask = nil
         loadTask?.cancel()
         loadTask = nil
         loadedIdentity = nil
@@ -158,6 +187,8 @@ final class LyricsController: ObservableObject {
         let playing = newInfo?.isPlaying ?? false
         if playing != isPlaying {
             isPlaying = playing
+            // Transcription listens only while music plays.
+            updateTranscription()
         }
         updateIndex()
         updateTimer()
@@ -166,6 +197,9 @@ final class LyricsController: ObservableObject {
     private func songChanged() {
         loadTask?.cancel()
         loadTask = nil
+        retryTask?.cancel()
+        retryTask = nil
+        retryCount = 0
         loadedIdentity = nil
         loadedWithLength = false
         currentIndex = nil
@@ -231,9 +265,45 @@ final class LyricsController: ObservableObject {
             self.offset = self.offsets[identity] ?? 0
             self.hasCustomTiming = self.offsets[identity] != nil
             self.status = outcome
+            if case .failed = outcome {
+                self.scheduleRetry(for: identity)
+            }
             self.updateIndex()
             self.updateTimer()
             self.updateTranscription()
+        }
+    }
+
+    /// After a failure: tries again in 5 s, 15 s, then 60 s, three times per song at most.
+    private func scheduleRetry(for identity: String) {
+        retryTask?.cancel()
+        retryTask = nil
+        guard retryCount < Self.retryDelays.count else { return }
+        let delay = Self.retryDelays[retryCount]
+        retryCount += 1
+        retryTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard !Task.isCancelled, let self, self.query?.identity == identity else { return }
+            self.retryTask = nil
+            self.retryIfFailed()
+        }
+    }
+
+    /// Looks the song up again if the last lookup failed. Keeps the failure on screen until
+    /// the new answer arrives.
+    private func retryIfFailed() {
+        guard case .failed = status, loadTask == nil else { return }
+        retryTask?.cancel()
+        retryTask = nil
+        loadedIdentity = nil
+        load(after: 0)
+    }
+
+    private func networkChanged(satisfied: Bool) {
+        let cameBack = satisfied && !networkSatisfied
+        networkSatisfied = satisfied
+        if cameBack {
+            retryIfFailed()
         }
     }
 
@@ -296,9 +366,10 @@ final class LyricsController: ObservableObject {
         }
     }
 
-    /// Listens only while the column shows a song LRCLIB doesn't have.
+    /// Listens only while the column shows a song LRCLIB doesn't have and music is playing.
+    /// Pausing stops it; resuming starts again with the lines heard so far.
     private func updateTranscription() {
-        if transcribesMissingLyrics, isVisible, status == .notFound, let identity = loadedIdentity {
+        if transcribesMissingLyrics, isVisible, isPlaying, status == .notFound, let identity = loadedIdentity {
             transcriber.start(songID: identity)
         } else {
             transcriber.stop()

@@ -9,6 +9,9 @@ import Foundation
 ///
 /// Start and stop it on the main thread and read it from one other queue. Only the IO block
 /// runs on the audio queue. Needs the same System Audio Recording permission as the EQ.
+/// The aggregate is tied to the output device it started with, so `onNeedsRestart` fires (on
+/// the main thread) when that stops being right: the default output changes, the device dies
+/// or the sample rate changes. The owner rebuilds it with stop() and a fresh start().
 final class SystemAudioCapture: @unchecked Sendable {
     enum CaptureError: LocalizedError {
         case noOutputDevice
@@ -34,12 +37,24 @@ final class SystemAudioCapture: @unchecked Sendable {
         }
     }
 
+    /// Set before start(). Called on the main thread; may fire more than once for one change.
+    var onNeedsRestart: (@MainActor () -> Void)?
+
     private(set) var sampleRate: Double = 48_000
     private var capture: OpaquePointer?
     private var tapID = AudioDevices.unknown
     private var aggregateID = AudioDevices.unknown
+    private var outputDeviceID = AudioDevices.unknown
     private var ioProcID: AudioDeviceIOProcID?
     private let ioQueue = DispatchQueue(label: "com.spencermarchant.vynl.listen", qos: .userInitiated)
+
+    /// A HAL property listener, kept so stop() can remove it with the same block.
+    private struct Listener {
+        let object: AudioObjectID
+        var address: AudioObjectPropertyAddress
+        let block: AudioObjectPropertyListenerBlock
+    }
+    private var listeners: [Listener] = []
 
     deinit {
         stop()
@@ -56,6 +71,7 @@ final class SystemAudioCapture: @unchecked Sendable {
 
     /// Safe to call more than once.
     func stop() {
+        removeListeners()
         if let ioProcID, aggregateID != AudioDevices.unknown {
             AudioDeviceStop(aggregateID, ioProcID)
             AudioDeviceDestroyIOProcID(aggregateID, ioProcID)
@@ -75,6 +91,7 @@ final class SystemAudioCapture: @unchecked Sendable {
             dd_capture_destroy(capture)
             self.capture = nil
         }
+        outputDeviceID = AudioDevices.unknown
     }
 
     /// Mono samples heard since the last call, oldest first, at `sampleRate`.
@@ -157,6 +174,56 @@ final class SystemAudioCapture: @unchecked Sendable {
 
         status = AudioDeviceStart(aggregate, procID)
         guard status == 0 else { throw CaptureError.start(status) }
+
+        outputDeviceID = outputDevice
+        addListener(AudioDevices.system, kAudioHardwarePropertyDefaultOutputDevice)
+        addListener(outputDevice, kAudioDevicePropertyDeviceIsAlive)
+        addListener(aggregate, kAudioDevicePropertyNominalSampleRate)
+    }
+
+    /// Listens on the main queue. Each change is checked before asking for a rebuild, so a
+    /// notification that changes nothing (or arrives late, after a rebuild) is ignored.
+    private func addListener(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector) {
+        var address = AudioDevices.propertyAddress(selector)
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            MainActor.assumeIsolated {
+                guard let self, self.needsRestart(for: selector) else { return }
+                self.onNeedsRestart?()
+            }
+        }
+        let status = AudioObjectAddPropertyListenerBlock(object, &address, DispatchQueue.main, block)
+        if status == 0 {
+            listeners.append(Listener(object: object, address: address, block: block))
+        } else {
+            NSLog("VYNL: couldn't watch the listening device (error %d)", status)
+        }
+    }
+
+    private func removeListeners() {
+        for var listener in listeners {
+            AudioObjectRemovePropertyListenerBlock(listener.object, &listener.address, DispatchQueue.main, listener.block)
+        }
+        listeners.removeAll()
+    }
+
+    /// Whether the change behind a notification means the capture is out of date.
+    private func needsRestart(for selector: AudioObjectPropertySelector) -> Bool {
+        guard aggregateID != AudioDevices.unknown, outputDeviceID != AudioDevices.unknown else { return false }
+        switch selector {
+        case kAudioHardwarePropertyDefaultOutputDevice:
+            return AudioDevices.defaultOutputDevice() != outputDeviceID
+        case kAudioDevicePropertyDeviceIsAlive:
+            var address = AudioDevices.propertyAddress(kAudioDevicePropertyDeviceIsAlive)
+            var alive: UInt32 = 1
+            var size = UInt32(MemoryLayout<UInt32>.size)
+            let status = AudioObjectGetPropertyData(outputDeviceID, &address, 0, nil, &size, &alive)
+            return status != 0 || alive == 0
+        case kAudioDevicePropertyNominalSampleRate:
+            guard let rate = AudioDevices.nominalSampleRate(of: aggregateID) else { return true }
+            return rate != sampleRate
+        default:
+            return true
+        }
     }
 
     /// Built in a static, nonisolated context so the block carries no actor isolation:

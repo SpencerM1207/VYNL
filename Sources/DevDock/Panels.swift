@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import WebKit
 
 extension NSPanel {
     /// Floats above normal windows on every Space, including over fullscreen apps,
@@ -39,6 +40,10 @@ final class DockPanel: NSPanel {
     override func sendEvent(_ event: NSEvent) {
         switch event.type {
         case .leftMouseDown:
+            // A drag whose mouse-up never arrived: finish it before starting over.
+            if isDragging {
+                endDragIfNeeded()
+            }
             // Screen coordinates, because the window itself moves during the drag.
             pressLocation = NSEvent.mouseLocation
             pressOrigin = frame.origin
@@ -61,12 +66,14 @@ final class DockPanel: NSPanel {
         case .leftMouseUp:
             super.sendEvent(event)
             let wasDragging = isDragging
+            // No press means endDragIfNeeded already finished this drag: not a click.
+            let hadPress = pressLocation != nil
             pressLocation = nil
             isDragging = false
             if wasDragging {
                 NSCursor.pop()
                 onDragEnded?()
-            } else {
+            } else if hadPress {
                 onClick?()
             }
         case .rightMouseDown:
@@ -75,6 +82,25 @@ final class DockPanel: NSPanel {
         default:
             super.sendEvent(event)
         }
+    }
+
+    /// Hiding the record mid-drag (hotkey or menu bar) would never see the mouse-up.
+    override func orderOut(_ sender: Any?) {
+        endDragIfNeeded()
+        super.orderOut(sender)
+    }
+
+    /// Finishes a drag that won't get its mouse-up: balances the cursor and lets the controller
+    /// snap and save the position. Without a drag, just forgets the press.
+    func endDragIfNeeded() {
+        guard isDragging else {
+            pressLocation = nil
+            return
+        }
+        isDragging = false
+        pressLocation = nil
+        NSCursor.pop()
+        onDragEnded?()
     }
 }
 
@@ -117,9 +143,24 @@ final class ExpandedPanel: NSPanel {
         return super.performKeyEquivalent(with: event)
     }
 
-    /// A text field being edited keeps Esc for itself.
+    /// A text field being edited, an input method mid-composition, or a web page (Spotify,
+    /// soundcloud.com) keeps Esc for itself.
     private var focusedViewWantsEscape: Bool {
-        firstResponder is NSText
+        guard let responder = firstResponder else { return false }
+        if responder is NSText {
+            return true
+        }
+        if let input = responder as? NSTextInputClient, input.hasMarkedText() {
+            return true
+        }
+        var view = responder as? NSView
+        while let current = view {
+            if current is WKWebView {
+                return true
+            }
+            view = current.superview
+        }
+        return false
     }
 }
 

@@ -121,6 +121,9 @@ final class SoundCloudService: ObservableObject {
 
     private var secrets: SoundCloudSecrets?
     private var searchTask: Task<Void, Never>?
+    /// The token request in flight, shared so concurrent refreshes don't spend the single-use
+    /// refresh token twice. Cleared when the keys change.
+    private var tokenTask: Task<String, Error>?
     private let decoder: JSONDecoder = {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
@@ -180,6 +183,12 @@ final class SoundCloudService: ObservableObject {
             let token = try await requestToken(grant: ["grant_type": "client_credentials"], secrets: candidate)
             candidate.apply(token)
             try candidate.save()
+            // A search still running on the old keys must not write them back.
+            searchTask?.cancel()
+            tokenTask = nil
+            if state == .searching {
+                state = .idle
+            }
             secrets = candidate
             hasCredentials = true
             return nil
@@ -189,6 +198,8 @@ final class SoundCloudService: ObservableObject {
     }
 
     func removeCredentials() {
+        searchTask?.cancel()
+        tokenTask = nil
         SoundCloudSecrets.delete()
         secrets = nil
         hasCredentials = false
@@ -240,28 +251,50 @@ final class SoundCloudService: ObservableObject {
     }
 
     private func validAccessToken(forceNew: Bool = false) async throws -> String {
-        guard var current = secrets else { throw SoundCloudError.noCredentials }
+        guard let current = secrets else { throw SoundCloudError.noCredentials }
         if !forceNew,
            let token = current.accessToken,
            let expiry = current.expiresAt,
            expiry > Date().addingTimeInterval(60) {
             return token
         }
-        var fresh: SoundCloudTokenResponse?
-        if let refresh = current.refreshToken {
-            fresh = try? await requestToken(
-                grant: ["grant_type": "refresh_token", "refresh_token": refresh],
-                secrets: current
-            )
+        // Join a refresh that's already running rather than starting a second one.
+        let task: Task<String, Error>
+        if let running = tokenTask {
+            task = running
+        } else {
+            task = Task { [self] in
+                var fresh: SoundCloudTokenResponse?
+                if let refresh = current.refreshToken {
+                    fresh = try? await self.requestToken(
+                        grant: ["grant_type": "refresh_token", "refresh_token": refresh],
+                        secrets: current
+                    )
+                }
+                if fresh == nil {
+                    fresh = try await self.requestToken(grant: ["grant_type": "client_credentials"], secrets: current)
+                }
+                guard let fresh else { throw SoundCloudError.badResponse }
+                // The keys may have been removed or replaced while the request was out.
+                guard var latest = self.secrets,
+                      latest.clientID == current.clientID,
+                      latest.clientSecret == current.clientSecret
+                else { throw CancellationError() }
+                latest.apply(fresh)
+                try? latest.save()
+                self.secrets = latest
+                return fresh.accessToken
+            }
+            tokenTask = task
         }
-        if fresh == nil {
-            fresh = try await requestToken(grant: ["grant_type": "client_credentials"], secrets: current)
+        do {
+            let token = try await task.value
+            if tokenTask == task { tokenTask = nil }
+            return token
+        } catch {
+            if tokenTask == task { tokenTask = nil }
+            throw error
         }
-        guard let fresh else { throw SoundCloudError.badResponse }
-        current.apply(fresh)
-        try? current.save()
-        secrets = current
-        return fresh.accessToken
     }
 
     private func requestToken(grant: [String: String], secrets: SoundCloudSecrets) async throws -> SoundCloudTokenResponse {

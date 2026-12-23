@@ -31,54 +31,82 @@ final class AppleMusicSearch: ObservableObject {
     @Published private(set) var playingID: String?
 
     private var searchTask: Task<Void, Never>?
+    private var libraryTask: Task<Void, Never>?
+    /// Bumped by every search and clear, so a slow answer from an older search is dropped.
+    private var generation = 0
+    private var libraryFinished = false
+    private var catalogFinished = false
+    private var catalogError: String?
 
     func search() {
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
         searchTask?.cancel()
+        libraryTask?.cancel()
         guard !text.isEmpty else {
             clear()
             return
         }
+        generation += 1
+        let current = generation
         state = .searching
-        // Your library, through the Music app.
-        do {
-            library = try MusicAppBridge.searchLibrary(text)
-            libraryMessage = nil
-        } catch {
-            library = []
-            libraryMessage = error.localizedDescription
+        library = []
+        catalog = []
+        libraryMessage = nil
+        libraryFinished = false
+        catalogFinished = false
+        catalogError = nil
+        // Your library, through the Music app (AppleScript runs off the main thread).
+        libraryTask = Task { [weak self] in
+            var tracks: [MusicAppBridge.LibraryTrack] = []
+            var message: String?
+            do {
+                tracks = try await MusicAppBridge.searchLibrary(text)
+            } catch {
+                message = error.localizedDescription
+            }
+            guard let self, self.generation == current else { return }
+            self.library = tracks
+            self.libraryMessage = message
+            self.libraryFinished = true
+            self.finishIfDone()
         }
         // The catalog, over the network.
         searchTask = Task { [weak self] in
+            var songs: [CatalogSong] = []
+            var failure: String?
             do {
-                let songs = try await Self.searchCatalog(text)
-                guard !Task.isCancelled else { return }
-                self?.catalog = songs
-                self?.state = .done
+                songs = try await Self.searchCatalog(text)
             } catch {
-                guard !Task.isCancelled else { return }
-                self?.catalog = []
-                let hasLibraryResults = !(self?.library.isEmpty ?? true)
-                self?.state = hasLibraryResults ? .done : .failed("Couldn't search Apple Music: \(error.localizedDescription)")
+                failure = "Couldn't search Apple Music: \(error.localizedDescription)"
             }
+            guard let self, self.generation == current else { return }
+            self.catalog = songs
+            self.catalogError = failure
+            self.catalogFinished = true
+            self.finishIfDone()
         }
     }
 
     func clear() {
+        generation += 1
         searchTask?.cancel()
+        libraryTask?.cancel()
         library = []
         catalog = []
         libraryMessage = nil
+        playingID = nil
         state = .idle
     }
 
     func play(_ track: MusicAppBridge.LibraryTrack) {
-        do {
-            try MusicAppBridge.play(persistentID: track.id)
-            playingID = track.id
-            libraryMessage = nil
-        } catch {
-            libraryMessage = error.localizedDescription
+        Task { [weak self] in
+            do {
+                try await MusicAppBridge.play(persistentID: track.id)
+                self?.playingID = track.id
+                self?.libraryMessage = nil
+            } catch {
+                self?.libraryMessage = error.localizedDescription
+            }
         }
     }
 
@@ -88,6 +116,16 @@ final class AppleMusicSearch: ObservableObject {
     }
 
     // MARK: - Private
+
+    /// Both searches answered: done, unless the catalog failed and the library found nothing.
+    private func finishIfDone() {
+        guard libraryFinished, catalogFinished else { return }
+        if let catalogError, library.isEmpty {
+            state = .failed(catalogError)
+        } else {
+            state = .done
+        }
+    }
 
     private struct CatalogResponse: Decodable {
         let results: [Result]
@@ -110,7 +148,7 @@ final class AppleMusicSearch: ObservableObject {
             URLQueryItem(name: "media", value: "music"),
             URLQueryItem(name: "entity", value: "song"),
             URLQueryItem(name: "limit", value: "30"),
-            URLQueryItem(name: "country", value: Locale.current.region?.identifier ?? "US"),
+            URLQueryItem(name: "country", value: catalogCountry),
         ]
         guard let url = components.url else { return [] }
         let (data, response) = try await URLSession.shared.data(from: url)
@@ -131,6 +169,14 @@ final class AppleMusicSearch: ObservableObject {
                 musicURL: result.trackViewUrl.flatMap(musicAppURL(from:))
             )
         }
+    }
+
+    /// The iTunes API wants a two-letter country code. Some regions are numbers (419 is Latin
+    /// America, 150 Europe), which it rejects.
+    private static var catalogCountry: String {
+        let region = Locale.current.region?.identifier ?? ""
+        let isTwoLetters = region.count == 2 && region.unicodeScalars.allSatisfy { $0.isASCII && CharacterSet.letters.contains($0) }
+        return isTwoLetters ? region : "US"
     }
 
     /// https://music.apple.com/us/album/x/123?i=456 → music://music.apple.com/us/album/x/123?i=456

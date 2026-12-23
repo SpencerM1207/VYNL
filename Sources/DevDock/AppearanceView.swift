@@ -167,7 +167,7 @@ struct AppearanceView: View {
         case .auto:
             return "Shows whatever's playing on your Mac."
         case .soundCloud:
-            return "Sticks to SoundCloud (in VYNL or a browser): its song, controls and lyrics, even when something else plays."
+            return "Sticks to SoundCloud in VYNL: its song, controls and lyrics, even when something else plays."
         case .spotify, .appleMusic:
             return "Sticks to \(nowPlaying.followed.title): its song, controls and lyrics, even when something else plays."
         }
@@ -222,11 +222,9 @@ struct AppearanceView: View {
     /// open while sampling and a moment after.
     private func setSampling(_ active: Bool) {
         if active {
-            dock.holdOpen = true
+            dock.setHold(.eyedropper, true)
         } else {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [dock] in
-                dock.holdOpen = false
-            }
+            dock.releaseHold(.eyedropper, after: 0.3)
         }
     }
 

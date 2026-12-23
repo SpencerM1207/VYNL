@@ -366,7 +366,9 @@ struct TransportControls: View {
 struct SeekBar: View {
     @Environment(\.theme) private var theme
     @ObservedObject var nowPlaying: NowPlayingService
-    @State private var dragFraction: Double?
+    /// Where the knob is being dragged. GestureState resets itself if the drag is cancelled
+    /// (the bar disables or the panel hides mid-drag), so the knob never stays frozen.
+    @GestureState private var dragFraction: Double?
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 0.5)) { context in
@@ -395,12 +397,13 @@ struct SeekBar: View {
                     .contentShape(Rectangle())
                     .gesture(
                         DragGesture(minimumDistance: 0)
-                            .onChanged { value in
-                                dragFraction = min(max(Double(value.location.x / width), 0), 1)
+                            .updating($dragFraction) { value, state, _ in
+                                state = min(max(Double(value.location.x / width), 0), 1)
                             }
                             .onEnded { value in
                                 let target = min(max(Double(value.location.x / width), 0), 1)
-                                dragFraction = nil
+                                // The song may have changed during the drag: use its length now.
+                                let duration = nowPlaying.info?.duration ?? 0
                                 if duration > 0 {
                                     nowPlaying.seek(to: target * duration)
                                 }

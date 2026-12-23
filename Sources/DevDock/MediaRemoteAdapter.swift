@@ -44,6 +44,14 @@ final class MediaRemoteAdapter {
         launchStream()
     }
 
+    /// Starts the stream again after a failure. NowPlayingService calls this while it's in
+    /// Spotify fallback mode, with backoff and after the Mac wakes.
+    func restart() {
+        stopped = false
+        quickFailures = 0
+        launchStream()
+    }
+
     func stop() {
         stopped = true
         if let process {
@@ -106,7 +114,7 @@ final class MediaRemoteAdapter {
             try process.run()
             self.process = process
         } catch {
-            NSLog("VYNL: couldn't launch mediaremote-adapter: \(error.localizedDescription)")
+            NSLog("VYNL: couldn't launch mediaremote-adapter: %@", error.localizedDescription)
             onFailure?()
         }
     }
@@ -116,7 +124,7 @@ final class MediaRemoteAdapter {
         guard !stopped else { return }
         quickFailures = seconds < 5 ? quickFailures + 1 : 0
         if quickFailures >= 3 {
-            NSLog("VYNL: mediaremote-adapter keeps exiting (status \(status)).")
+            NSLog("VYNL: mediaremote-adapter keeps exiting (status %d).", status)
             onFailure?()
             return
         }
@@ -177,7 +185,7 @@ final class MediaRemoteAdapter {
             try process.run()
             oneShots.insert(process)
         } catch {
-            NSLog("VYNL: adapter command \(arguments) failed: \(error.localizedDescription)")
+            NSLog("VYNL: adapter command %@ failed: %@", arguments.joined(separator: " "), error.localizedDescription)
         }
     }
 
@@ -281,18 +289,38 @@ final class MediaRemoteAdapter {
 }
 
 /// Splits a byte stream into newline-terminated lines. Used by one reader at a time.
+/// Artwork lines can be several MB of base64, so each chunk is searched once (only the new
+/// bytes) and the buffer is compacted at most once per chunk.
 private final class LineReader {
     private var buffer = Data()
+    /// Bytes before this offset have been searched and hold no unconsumed newline.
+    private var scanOffset = 0
+    /// Bytes before this offset were already handed out as lines.
+    private var consumed = 0
 
     func append(_ data: Data) -> [Data] {
         buffer.append(data)
         var lines: [Data] = []
-        while let newline = buffer.firstIndex(of: 0x0A) {
-            let line = buffer[buffer.startIndex..<newline]
-            if !line.isEmpty {
-                lines.append(Data(line))
+        let count = buffer.count
+        buffer.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            guard let base = raw.baseAddress else { return }
+            while scanOffset < count {
+                guard let hit = memchr(base + scanOffset, 0x0A, count - scanOffset) else {
+                    scanOffset = count
+                    break
+                }
+                let newline = base.distance(to: UnsafeRawPointer(hit))
+                if newline > consumed {
+                    lines.append(Data(bytes: base + consumed, count: newline - consumed))
+                }
+                consumed = newline + 1
+                scanOffset = consumed
             }
-            buffer.removeSubrange(buffer.startIndex...newline)
+        }
+        if consumed > 0, consumed > 64 * 1024 || consumed > count / 2 {
+            buffer.removeSubrange(buffer.startIndex..<(buffer.startIndex + consumed))
+            scanOffset -= consumed
+            consumed = 0
         }
         return lines
     }

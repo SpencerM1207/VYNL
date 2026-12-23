@@ -67,7 +67,7 @@ struct HostedWebView: NSViewRepresentable {
 /// Spotify's web player. Signed in with your own account (cookies persist), searched and played
 /// on the site itself. The web view is created the first time the tab shows it.
 @MainActor
-final class MusicWebSession: NSObject, WKUIDelegate {
+final class MusicWebSession: NSObject, WKUIDelegate, WKNavigationDelegate {
     /// Buttons on the site's own player bar, for controls when macOS isn't routing them here.
     struct PlayerControls {
         let playPause: String
@@ -158,6 +158,10 @@ final class MusicWebSession: NSObject, WKUIDelegate {
         view.pageZoom = 0.8
         view.allowsBackForwardNavigationGestures = true
         view.uiDelegate = self
+        // Only for crash recovery below; the UI delegate still handles popups.
+        if view.navigationDelegate == nil {
+            view.navigationDelegate = self
+        }
         view.load(URLRequest(url: home))
         WebViewParking.shared.park(view)
         return view
@@ -203,6 +207,18 @@ final class MusicWebSession: NSObject, WKUIDelegate {
         popups.first(where: { $0.webView === webView })?.close()
     }
 
+    // MARK: - WKNavigationDelegate
+
+    /// WebKit's content process crashed or was killed, leaving a blank page (and possibly a stale
+    /// "playing" state). Load the site again.
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        if webView.url == nil {
+            webView.load(URLRequest(url: home))
+        } else {
+            webView.reload()
+        }
+    }
+
     private func removePopup(_ popup: WebPopup) {
         popups.removeAll { $0 === popup }
         if popups.isEmpty {
@@ -234,13 +250,24 @@ final class WebPopup: NSObject, NSWindowDelegate {
         panel.hidesOnDeactivate = false
         // Above the player, which sits at the status bar level.
         panel.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        // Like the player: follows you to the active desktop instead of joining all of them.
+        panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
         panel.contentView = webView
         panel.delegate = self
-        panel.center()
     }
 
     func show() {
+        // Center on the player's screen, not always the main display.
+        let screen = NSApp.windows.first(where: { $0 is ExpandedPanel && $0.isVisible })?.screen ?? NSScreen.main
+        if let visible = screen?.visibleFrame {
+            let size = panel.frame.size
+            panel.setFrameOrigin(NSPoint(
+                x: (visible.midX - size.width / 2).rounded(),
+                y: (visible.midY - size.height / 2).rounded()
+            ))
+        } else {
+            panel.center()
+        }
         panel.orderFrontRegardless()
         panel.makeKey()
     }

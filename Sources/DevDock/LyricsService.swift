@@ -303,6 +303,9 @@ actor LyricsClient {
     private let session: URLSession
     private var cache: [String: Lookup] = [:]
     private var cacheOrder: [String] = []
+    /// Lookups under way, so a second ask for the same song waits for the first instead of
+    /// going to the network again. The flag says whether the answer may be cached.
+    private var inFlight: [String: Task<(Lookup, Bool), Error>] = [:]
 
     private init() {
         let configuration = URLSessionConfiguration.default
@@ -318,11 +321,29 @@ actor LyricsClient {
         if let cached = cache[key] {
             return cached
         }
-        let result = try await lookUp(query)
-        cache[key] = result
-        cacheOrder.append(key)
-        if cacheOrder.count > Self.cacheLimit {
-            cache[cacheOrder.removeFirst()] = nil
+        if let running = inFlight[key] {
+            return try await running.value.0
+        }
+        let task = Task { try await self.lookUp(query) }
+        inFlight[key] = task
+        let outcome: (lookup: Lookup, cacheable: Bool)
+        do {
+            outcome = try await task.value
+        } catch {
+            inFlight[key] = nil
+            throw error
+        }
+        inFlight[key] = nil
+        let result = outcome.lookup
+        // A "not found" after a failed request might just be the network: ask again next time.
+        if outcome.cacheable {
+            if cache[key] == nil {
+                cacheOrder.append(key)
+                if cacheOrder.count > Self.cacheLimit {
+                    cache[cacheOrder.removeFirst()] = nil
+                }
+            }
+            cache[key] = result
         }
         return result
     }
@@ -338,6 +359,14 @@ actor LyricsClient {
         let instrumental: Bool?
         let plainLyrics: String?
         let syncedLyrics: String?
+    }
+
+    /// How one request went. `skipped` means there was nothing to ask, which is no answer.
+    private enum Answer {
+        /// 200, or 400 / 404 ("no such song"), which answer with no tracks.
+        case answered([Track])
+        case skipped
+        case failed(Error)
     }
 
     private struct Candidate {
@@ -359,10 +388,11 @@ actor LyricsClient {
         let markers: Set<String>
     }
 
-    private func lookUp(_ query: LyricsQuery) async throws -> Lookup {
+    /// The answer and whether it's safe to cache: a "not found" after a failed request isn't.
+    private func lookUp(_ query: LyricsQuery) async throws -> (Lookup, Bool) {
         let title = query.title.trimmingCharacters(in: .whitespaces)
         let artist = query.artist.trimmingCharacters(in: .whitespaces)
-        guard !title.isEmpty else { return .notFound }
+        guard !title.isEmpty else { return (.notFound, true) }
 
         let searchTitle = LyricsMatcher.searchTitle(title)
         let mainArtist = artist.isEmpty ? "" : LyricsMatcher.primaryArtist(artist)
@@ -381,10 +411,11 @@ actor LyricsClient {
 
         var best: Candidate?
         var anyAnswered = false
+        var anyFailed = false
         var lastError: Error?
-        func consider(_ result: Result<[Track], Error>) {
-            switch result {
-            case .success(let tracks):
+        func consider(_ answer: Answer) {
+            switch answer {
+            case .answered(let tracks):
                 anyAnswered = true
                 for track in tracks {
                     guard let candidate = evaluate(track, names),
@@ -393,7 +424,10 @@ actor LyricsClient {
                     else { continue }
                     best = candidate
                 }
-            case .failure(let error):
+            case .skipped:
+                break
+            case .failed(let error):
+                anyFailed = true
                 lastError = error
             }
         }
@@ -429,14 +463,17 @@ actor LyricsClient {
             }
         }
 
+        if Task.isCancelled {
+            throw CancellationError()
+        }
         if let best {
-            return .found(best.lyrics)
+            return (.found(best.lyrics), true)
         }
         // A fallback search failing doesn't make the whole lookup a failure.
         if !anyAnswered, let lastError {
             throw lastError
         }
-        return .notFound
+        return (.notFound, !anyFailed)
     }
 
     private func searchQuery(title: String, artist: String) -> [URLQueryItem]? {
@@ -450,20 +487,20 @@ actor LyricsClient {
         return items
     }
 
-    /// One request, decoded; no items means nothing to ask. `single` for /api/get, which
-    /// answers with one track instead of a list.
-    private func tracks(_ path: String, _ items: [URLQueryItem]?, single: Bool) async -> Result<[Track], Error> {
-        guard let items else { return .success([]) }
+    /// One request, decoded; no items means nothing to ask (`skipped`). `single` for /api/get,
+    /// which answers with one track instead of a list.
+    private func tracks(_ path: String, _ items: [URLQueryItem]?, single: Bool) async -> Answer {
+        guard let items else { return .skipped }
         do {
             try Task.checkCancellation()
-            guard let data = try await request(path, items) else { return .success([]) }
+            guard let data = try await request(path, items) else { return .answered([]) }
             let decoder = JSONDecoder()
             if single {
-                return .success([try decoder.decode(Track.self, from: data)])
+                return .answered([try decoder.decode(Track.self, from: data)])
             }
-            return .success(try decoder.decode([Track].self, from: data))
+            return .answered(try decoder.decode([Track].self, from: data))
         } catch {
-            return .failure(error)
+            return .failed(error)
         }
     }
 

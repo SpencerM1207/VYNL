@@ -521,24 +521,14 @@ private struct TranscriptView: View {
                 ScrollView(.vertical, showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 10) {
                         Color.clear.frame(height: 12)
-                        ForEach(Array(transcriber.lines.enumerated()), id: \.offset) { _, line in
-                            Text(line)
-                                .font(theme.font(16, .bold))
-                                .foregroundStyle(theme.text.opacity(0.5))
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        if !transcriber.partial.isEmpty {
-                            Text(transcriber.partial)
-                                .font(theme.font(18, .bold))
-                                .foregroundStyle(theme.text)
-                                .shadow(color: theme.accent.opacity(0.4), radius: 10)
-                                .fixedSize(horizontal: false, vertical: true)
-                        } else if transcriber.lines.isEmpty {
-                            Text(transcriber.hearsAudio ? "Listening…" : "No sound is reaching VYNL. Allow it in System Settings > Privacy & Security > Screen & System Audio Recording.")
-                                .font(theme.font(transcriber.hearsAudio ? 16 : 11, .semibold))
-                                .foregroundStyle(theme.textSecondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
+                        // Its own view, so a changing partial line doesn't lay out every line.
+                        TranscriptLines(lines: transcriber.lines)
+                            .equatable()
+                        TranscriptPartialLine(
+                            partial: transcriber.partial,
+                            hasLines: !transcriber.lines.isEmpty,
+                            hearsAudio: transcriber.hearsAudio
+                        )
                         Color.clear.frame(height: 24).id(Self.bottomID)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -561,6 +551,51 @@ private struct TranscriptView: View {
     }
 
     private static let bottomID = "transcript-end"
+}
+
+/// The finished transcript lines, laid out lazily. Equatable, so it redraws only when a line
+/// is added, not on every partial update.
+private struct TranscriptLines: View, Equatable {
+    @Environment(\.theme) private var theme
+    let lines: [String]
+
+    nonisolated static func == (lhs: TranscriptLines, rhs: TranscriptLines) -> Bool {
+        lhs.lines == rhs.lines
+    }
+
+    var body: some View {
+        LazyVStack(alignment: .leading, spacing: 10) {
+            ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                Text(line)
+                    .font(theme.font(16, .bold))
+                    .foregroundStyle(theme.text.opacity(0.5))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+}
+
+/// The line being heard right now, or a status note before anything has been heard.
+private struct TranscriptPartialLine: View {
+    @Environment(\.theme) private var theme
+    let partial: String
+    let hasLines: Bool
+    let hearsAudio: Bool
+
+    var body: some View {
+        if !partial.isEmpty {
+            Text(partial)
+                .font(theme.font(18, .bold))
+                .foregroundStyle(theme.text)
+                .shadow(color: theme.accent.opacity(0.4), radius: 10)
+                .fixedSize(horizontal: false, vertical: true)
+        } else if !hasLines {
+            Text(hearsAudio ? "Listening…" : "No sound is reaching VYNL. Allow it in System Settings > Privacy & Security > Screen & System Audio Recording.")
+                .font(theme.font(hearsAudio ? 16 : 11, .semibold))
+                .foregroundStyle(theme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
 }
 
 /// A centered icon, title and hint for the states without lyrics to show.

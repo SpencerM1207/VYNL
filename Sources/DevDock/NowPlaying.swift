@@ -30,6 +30,19 @@ struct NowPlayingInfo {
         }
         return max(seconds, 0)
     }
+
+    /// Whether the player would look the same showing either: same song, state, source and
+    /// artwork, with positions less than a second apart.
+    func isSameDisplay(as other: NowPlayingInfo, at date: Date = Date()) -> Bool {
+        title == other.title
+            && artist == other.artist
+            && album == other.album
+            && duration == other.duration
+            && isPlaying == other.isPlaying
+            && sourceBundleID == other.sourceBundleID
+            && artworkKey == other.artworkKey
+            && abs(currentElapsed(at: date) - other.currentElapsed(at: date)) < 1.0
+    }
 }
 
 /// Commands for playback VYNL runs itself (the SoundCloud player and its web players).
@@ -175,19 +188,47 @@ final class NowPlayingService: ObservableObject {
         }
     }
 
+    /// Whether any source really reports playback: the adapter, VYNL's SoundCloud player or the
+    /// Spotify and Music bridges. Only real reports count, not the instant flip after a button
+    /// press, and not just the followed app. The EQ watchdog reads this.
+    var isAnythingPlaying: Bool {
+        (externalRaw?.isPlaying ?? false)
+            || (internalInfo?.isPlaying ?? false)
+            || (spotifyInfo?.isPlaying ?? false)
+            || (musicInfo?.isPlaying ?? false)
+    }
+
     private static let followedKey = "followedSource"
+    /// How long a play/pause flip shows before the player confirms it.
+    private static let optimisticWindow: TimeInterval = 1.5
+    private static let firstAdapterRetryDelay: TimeInterval = 2
+    private static let maxAdapterRetryDelay: TimeInterval = 300
 
     private let adapter = MediaRemoteAdapter()
     private let spotify = SpotifyBridge()
     private let music = MusicAppBridge()
-    /// The adapter's report as it came (or Spotify's, in fallback mode).
+    /// The adapter's last real report (or Spotify's, in fallback mode).
     private var externalRaw: NowPlayingInfo?
+    /// A play/pause flip shown right away after the button, until the adapter reports or it expires.
+    private var optimisticPlaying: (value: Bool, until: Date)?
+    private var optimisticExpiry: DispatchWorkItem?
     private var internalInfo: NowPlayingInfo?
+    /// When VYNL's SoundCloud player last played or changed songs.
+    private var internalUpdatedAt: Date?
     /// From the bridges, while following those apps.
     private var spotifyInfo: NowPlayingInfo?
     private var musicInfo: NowPlayingInfo?
-    /// The last SoundCloud song seen, for following SoundCloud while something else plays.
+    /// The last SoundCloud song seen, for following SoundCloud while something else plays, and
+    /// when it was last seen playing (or changing).
     private var lastSoundCloudInfo: NowPlayingInfo?
+    private var lastSoundCloudSeenAt: Date?
+    /// The same for Spotify's web player in VYNL, for following Spotify.
+    private var lastSpotifyWebInfo: NowPlayingInfo?
+    private var lastSpotifyWebSeenAt: Date?
+    /// In Spotify fallback mode, the adapter is tried again after this long (doubling each time).
+    private var adapterRetryDelay = NowPlayingService.firstAdapterRetryDelay
+    private var adapterRetry: DispatchWorkItem?
+    private var wakeObserver: NSObjectProtocol?
 
     init() {
         followed = UserDefaults.standard.string(forKey: Self.followedKey).flatMap(PlayerSource.init(rawValue:)) ?? .auto
@@ -212,19 +253,18 @@ final class NowPlayingService: ObservableObject {
             return
         }
         adapter.onUpdate = { [weak self] info in
-            guard let self else { return }
-            if self.backend != .adapter {
-                self.backend = .adapter
-            }
-            let changedTrack = info?.title != self.externalRaw?.title || info?.isPlaying != self.externalRaw?.isPlaying
-            self.externalRaw = info
-            if let info, info.sourceBundleID == SourceIDs.devDock, changedTrack {
-                self.onOwnWebAudio?()
-            }
-            self.refresh()
+            self?.adapterReported(info)
         }
         adapter.onFailure = { [weak self] in
-            self?.useSpotifyFallback()
+            self?.adapterFailed()
+        }
+        // After sleep, try the adapter again right away if VYNL fell back to Spotify.
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.retryAdapterNow()
         }
         adapter.start()
     }
@@ -233,10 +273,20 @@ final class NowPlayingService: ObservableObject {
         adapter.stop()
         spotify.stop()
         music.stop()
+        adapterRetry?.cancel()
+        adapterRetry = nil
+        clearOptimistic()
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+            self.wakeObserver = nil
+        }
     }
 
     /// VYNL's SoundCloud player reports here.
     func setInternal(_ newInfo: NowPlayingInfo?) {
+        if newInfo?.isPlaying == true || newInfo?.title != internalInfo?.title || newInfo?.isPlaying != internalInfo?.isPlaying {
+            internalUpdatedAt = Date()
+        }
         internalInfo = newInfo
         refresh()
     }
@@ -266,13 +316,9 @@ final class NowPlayingService: ObservableObject {
         case .internalPlayer:
             onInternalCommand?(.togglePlayPause)
         case .adapter:
-            if var current = externalRaw {
+            if let current = external {
                 // Flip right away so the record and button respond before the player confirms.
-                current.elapsed = current.currentElapsed()
-                current.elapsedAt = Date()
-                current.isPlaying.toggle()
-                externalRaw = current
-                refresh()
+                showOptimistic(playing: !current.isPlaying)
             }
             adapter.send(.togglePlayPause)
         case .spotifyApp:
@@ -365,57 +411,180 @@ final class NowPlayingService: ObservableObject {
         backend != .spotify && adapter.isInstalled
     }
 
-    /// The adapter's report, with VYNL's own web audio labeled as Spotify or SoundCloud.
+    /// The adapter's report, with VYNL's own web audio labeled as Spotify or SoundCloud, and a
+    /// play/pause flip from the button shown until the player confirms it.
     private var external: NowPlayingInfo? {
         guard var info = externalRaw else { return nil }
         if info.sourceBundleID == SourceIDs.devDock {
-            info.sourceBundleID = ownWebSource == .spotify ? SourceIDs.spotifyWeb : SourceIDs.soundCloudWeb
+            if let internalInfo, internalInfo.title == info.title {
+                // VYNL's own SoundCloud widget, not one of the sites: don't let a stale
+                // ownWebSource label it Spotify (it would then count as Spotify's web song).
+                info.sourceBundleID = SourceIDs.soundCloudPlayer
+            } else {
+                info.sourceBundleID = ownWebSource == .spotify ? SourceIDs.spotifyWeb : SourceIDs.soundCloudWeb
+            }
+        }
+        if let optimistic = optimisticPlaying, optimistic.until > Date(), optimistic.value != info.isPlaying {
+            let flippedAt = optimistic.until.addingTimeInterval(-Self.optimisticWindow)
+            info.elapsed = info.currentElapsed(at: flippedAt)
+            info.elapsedAt = flippedAt
+            info.isPlaying = optimistic.value
         }
         return info
     }
 
-    /// In Auto, the SoundCloud player wins while it's playing, when nothing else is, or when the
-    /// "other" player is just macOS reporting VYNL's own web audio.
+    /// In Auto, the SoundCloud player wins while it's playing or when nothing else is.
     private var showsInternal: Bool {
         guard let internalInfo else { return false }
-        guard let external = externalRaw, !SourceIDs.isDevDock(external.sourceBundleID) else { return true }
+        guard let external = externalRaw else { return true }
         return internalInfo.isPlaying || !external.isPlaying
     }
 
     private func refresh() {
+        let now = Date()
         let external = self.external
-        if let external, SourceIDs.service(of: external.sourceBundleID) == .soundCloud {
-            lastSoundCloudInfo = external
+        if let external {
+            if SourceIDs.service(of: external.sourceBundleID) == .soundCloud {
+                if external.isPlaying || lastSoundCloudSeenAt == nil || external.title != lastSoundCloudInfo?.title {
+                    lastSoundCloudSeenAt = now
+                }
+                lastSoundCloudInfo = external
+            } else if external.sourceBundleID == SourceIDs.spotifyWeb {
+                if external.isPlaying || lastSpotifyWebSeenAt == nil || external.title != lastSpotifyWebInfo?.title {
+                    lastSpotifyWebSeenAt = now
+                }
+                lastSpotifyWebInfo = external
+            }
         }
+        let newInfo: NowPlayingInfo?
         switch followed {
         case .auto:
-            info = showsInternal ? internalInfo : external
+            newInfo = showsInternal ? internalInfo : external
         case .spotify:
-            info = Self.matching(external, .spotify) ?? spotifyInfo
+            // Something else took over macOS Now Playing: show VYNL's Spotify web song, paused.
+            newInfo = Self.matching(external, .spotify)
+                ?? spotifyInfo
+                ?? lastSpotifyWebInfo.map { Self.paused($0, seenAt: lastSpotifyWebSeenAt ?? now) }
         case .appleMusic:
-            info = Self.matching(external, .appleMusic) ?? musicInfo
+            newInfo = Self.matching(external, .appleMusic) ?? musicInfo
         case .soundCloud:
             if let internalInfo, internalInfo.isPlaying {
-                info = internalInfo
+                newInfo = internalInfo
             } else if let current = Self.matching(external, .soundCloud) {
-                info = current
-            } else if let internalInfo {
-                info = internalInfo
-            } else if var last = lastSoundCloudInfo {
-                // Something else took over macOS Now Playing: show the SoundCloud song, paused.
-                last.elapsed = last.currentElapsed()
-                last.elapsedAt = Date()
-                last.isPlaying = false
-                info = last
+                newInfo = current
             } else {
-                info = nil
+                // Something else took over macOS Now Playing: show whichever SoundCloud song was
+                // more recent, VYNL's player's or the last one seen elsewhere, paused.
+                let last = lastSoundCloudInfo.map { Self.paused($0, seenAt: lastSoundCloudSeenAt ?? now) }
+                if let internalInfo, let last {
+                    let internalIsNewer = (internalUpdatedAt ?? .distantPast) >= (lastSoundCloudSeenAt ?? .distantPast)
+                    newInfo = internalIsNewer ? internalInfo : last
+                } else {
+                    newInfo = internalInfo ?? last
+                }
             }
+        }
+        // Bridges poll every second; only publish when something on screen would change.
+        if !Self.sameDisplay(info, newInfo, at: now) {
+            info = newInfo
+        }
+    }
+
+    private static func sameDisplay(_ old: NowPlayingInfo?, _ new: NowPlayingInfo?, at date: Date) -> Bool {
+        switch (old, new) {
+        case (nil, nil): return true
+        case let (old?, new?): return old.isSameDisplay(as: new, at: date)
+        default: return false
         }
     }
 
     private static func matching(_ info: NowPlayingInfo?, _ service: PlayerSource) -> NowPlayingInfo? {
         guard let info, SourceIDs.service(of: info.sourceBundleID) == service else { return nil }
         return info
+    }
+
+    /// A song last seen at `seenAt`, frozen there and paused.
+    private static func paused(_ info: NowPlayingInfo, seenAt: Date) -> NowPlayingInfo {
+        var paused = info
+        paused.elapsed = info.currentElapsed(at: seenAt)
+        paused.elapsedAt = seenAt
+        paused.isPlaying = false
+        return paused
+    }
+
+    /// Shows `playing` for a moment after the play/pause button, before the player confirms it.
+    private func showOptimistic(playing: Bool) {
+        optimisticExpiry?.cancel()
+        optimisticPlaying = (playing, Date().addingTimeInterval(Self.optimisticWindow))
+        let expiry = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.optimisticPlaying = nil
+            self.optimisticExpiry = nil
+            self.refresh()
+        }
+        optimisticExpiry = expiry
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.optimisticWindow, execute: expiry)
+        refresh()
+    }
+
+    private func clearOptimistic() {
+        optimisticExpiry?.cancel()
+        optimisticExpiry = nil
+        optimisticPlaying = nil
+    }
+
+    private func adapterReported(_ info: NowPlayingInfo?) {
+        if backend != .adapter {
+            // The first message (even "nothing playing") means the adapter works.
+            if backend == .spotify {
+                NSLog("VYNL: mediaremote-adapter is working again.")
+            }
+            backend = .adapter
+            adapterRetry?.cancel()
+            adapterRetry = nil
+            adapterRetryDelay = Self.firstAdapterRetryDelay
+            updateBridges()
+        }
+        // Compare against the last real report, not the optimistic flip.
+        let changedTrack = info?.title != externalRaw?.title || info?.isPlaying != externalRaw?.isPlaying
+        externalRaw = info
+        clearOptimistic()
+        if let info, info.sourceBundleID == SourceIDs.devDock, changedTrack {
+            onOwnWebAudio?()
+        }
+        refresh()
+    }
+
+    private func adapterFailed() {
+        if backend == .spotify {
+            // A retry didn't work: back off and try again later.
+            adapter.stop()
+            scheduleAdapterRetry()
+        } else {
+            useSpotifyFallback()
+        }
+    }
+
+    /// Tries the adapter again after 2, 4, 8 … seconds, at most 5 minutes apart.
+    private func scheduleAdapterRetry() {
+        guard adapter.isInstalled else { return }
+        adapterRetry?.cancel()
+        let delay = adapterRetryDelay
+        adapterRetryDelay = min(delay * 2, Self.maxAdapterRetryDelay)
+        let retry = DispatchWorkItem { [weak self] in
+            guard let self, self.backend == .spotify else { return }
+            self.adapterRetry = nil
+            self.adapter.restart()
+        }
+        adapterRetry = retry
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: retry)
+    }
+
+    private func retryAdapterNow() {
+        guard backend == .spotify, adapter.isInstalled else { return }
+        adapterRetry?.cancel()
+        adapterRetry = nil
+        adapter.restart()
     }
 
     /// Polls Spotify while following it (or as the fallback) and Music while following it.
@@ -440,7 +609,9 @@ final class NowPlayingService: ObservableObject {
         adapter.stop()
         backend = .spotify
         externalRaw = nil
+        clearOptimistic()
         updateBridges()
         refresh()
+        scheduleAdapterRetry()
     }
 }

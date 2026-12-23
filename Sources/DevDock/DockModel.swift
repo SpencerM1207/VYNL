@@ -40,8 +40,24 @@ final class DockModel: ObservableObject {
         didSet { UserDefaults.standard.set(musicService.rawValue, forKey: Keys.musicService) }
     }
 
-    /// Keeps the player open while something VYNL owns is in front of it (a sign-in popup).
-    @Published var holdOpen = false
+    /// Why the player is being held open.
+    enum HoldReason: Hashable {
+        /// A sign-in popup from one of the web players (the site's name).
+        case popup(String)
+        /// The Settings eyedropper is sampling a color outside VYNL.
+        case eyedropper
+    }
+
+    /// Keeps the player open while something VYNL owns is in front of it (a sign-in popup, the
+    /// eyedropper). True while any hold is active; change it with setHold and releaseHold.
+    @Published private(set) var holdOpen = false
+
+    /// The hold whose release last changed holdOpen to false. Set before holdOpen changes, so
+    /// a holdOpen subscriber can see which hold just ended.
+    private(set) var lastReleasedHold: HoldReason?
+
+    private var holds: Set<HoldReason> = []
+    private var pendingReleases: [HoldReason: DispatchWorkItem] = [:]
 
     /// Pinned: the player stays open when you click another app.
     @Published var isPinned: Bool {
@@ -70,6 +86,39 @@ final class DockModel: ObservableObject {
         lyricsSide = defaults.string(forKey: Keys.lyricsSide).flatMap(LyricsSide.init(rawValue:)) ?? .right
         transcribesLyrics = defaults.object(forKey: Keys.transcribesLyrics) as? Bool ?? true
         musicService = defaults.string(forKey: Keys.musicService).flatMap(MusicService.init(rawValue:)) ?? .soundCloud
+    }
+
+    /// Starts or ends one hold. Starting a hold cancels a pending delayed release of it.
+    func setHold(_ reason: HoldReason, _ active: Bool) {
+        pendingReleases.removeValue(forKey: reason)?.cancel()
+        if active {
+            holds.insert(reason)
+        } else {
+            holds.remove(reason)
+        }
+        updateHoldOpen(releasing: reason)
+    }
+
+    /// Ends a hold after a delay, unless setHold(reason, true) comes first.
+    func releaseHold(_ reason: HoldReason, after delay: TimeInterval) {
+        pendingReleases.removeValue(forKey: reason)?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingReleases.removeValue(forKey: reason)
+            self.holds.remove(reason)
+            self.updateHoldOpen(releasing: reason)
+        }
+        pendingReleases[reason] = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func updateHoldOpen(releasing reason: HoldReason) {
+        let held = !holds.isEmpty
+        guard held != holdOpen else { return }
+        if !held {
+            lastReleasedHold = reason
+        }
+        holdOpen = held
     }
 
     private enum Keys {

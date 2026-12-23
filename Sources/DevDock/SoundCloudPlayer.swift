@@ -1,4 +1,5 @@
 import AppKit
+import Network
 import WebKit
 
 /// Plays SoundCloud tracks through SoundCloud's official embeddable player (the Widget API) in a
@@ -25,6 +26,12 @@ final class SoundCloudPlayer: NSObject, ObservableObject {
     private var pageReady = false
     private var pageFailed = false
     private var pendingScripts: [String] = []
+    /// The newest devdockLoad call, re-queued if the widget API turns out to be missing.
+    private var lastLoadScript: String?
+    /// Watches for the network to come back after the widget page failed (e.g. VYNL started offline).
+    private var pathMonitor: NWPathMonitor?
+
+    private static let offlineMessage = "Couldn't reach SoundCloud. VYNL will try again when you're online."
 
     override init() {
         let configuration = WKWebViewConfiguration()
@@ -122,7 +129,9 @@ final class SoundCloudPlayer: NSObject, ObservableObject {
             artworkKey: artworkKey
         ))
         loadArtwork(track.artworkURL(size: "t500x500"), for: track.id)
-        run("devdockLoad(\(Self.javaScriptString(url.absoluteString)))")
+        let script = "devdockLoad(\(Self.javaScriptString(url.absoluteString)))"
+        lastLoadScript = script
+        run(script)
     }
 
     private func setInfo(_ newInfo: NowPlayingInfo?) {
@@ -171,6 +180,15 @@ final class SoundCloudPlayer: NSObject, ObservableObject {
             isPlaying = false
             errorMessage = "SoundCloud's player couldn't play this track. Its uploader may have turned off embedding."
             update(playing: false, position: nil)
+        case "noapi":
+            // SoundCloud's widget API never loaded; retry the track once the page reloads.
+            markPageFailed()
+            if let script = lastLoadScript, !pendingScripts.contains(script) {
+                pendingScripts.append(script)
+            }
+            isPlaying = false
+            errorMessage = Self.offlineMessage
+            update(playing: false, position: nil)
         default:
             break
         }
@@ -208,9 +226,55 @@ final class SoundCloudPlayer: NSObject, ObservableObject {
         webView.loadHTMLString(Self.widgetPage, baseURL: URL(string: "https://devdock.local/"))
     }
 
+    /// The page (or SoundCloud's API inside it) didn't load: queue scripts and reload when online.
+    private func markPageFailed() {
+        pageReady = false
+        pageFailed = true
+        startPathMonitor()
+    }
+
+    /// Reloads the page when the network comes back while it's in a failed state. The monitor's
+    /// first update reports the current path, so one retry also happens right away if online.
+    private func startPathMonitor() {
+        guard pathMonitor == nil else { return }
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard path.status == .satisfied else { return }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, self.pageFailed else { return }
+                    self.loadPage()
+                }
+            }
+        }
+        monitor.start(queue: DispatchQueue.global(qos: .utility))
+        pathMonitor = monitor
+    }
+
+    private func stopPathMonitor() {
+        pathMonitor?.cancel()
+        pathMonitor = nil
+    }
+
+    private func evaluate(_ script: String) {
+        webView.evaluateJavaScript(script) { _, error in
+            Self.logScriptError(error)
+        }
+    }
+
+    /// Calls like devdockLoad(...) return undefined, which WebKit may report as an unsupported
+    /// result type; that one isn't a failure.
+    nonisolated private static func logScriptError(_ error: Error?) {
+        guard let error else { return }
+        if let webKitError = error as? WKError, webKitError.code == .javaScriptResultTypeIsUnsupported {
+            return
+        }
+        NSLog("VYNL: SoundCloud widget: %@", String(describing: error))
+    }
+
     private func run(_ script: String) {
         if pageReady {
-            webView.evaluateJavaScript(script, completionHandler: nil)
+            evaluate(script)
             return
         }
         pendingScripts.append(script)
@@ -284,6 +348,7 @@ final class SoundCloudPlayer: NSObject, ObservableObject {
       }
 
       window.devdockLoad = function (url) {
+        if (typeof SC === 'undefined') { post({ type: 'noapi' }); return; }
         var iframe = document.getElementById('sc');
         if (!widget) {
           iframe.src = 'https://w.soundcloud.com/player/?url=' + encodeURIComponent(url) + params;
@@ -308,20 +373,54 @@ final class SoundCloudPlayer: NSObject, ObservableObject {
 
 extension SoundCloudPlayer: WKNavigationDelegate {
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        pageReady = true
-        let scripts = pendingScripts
-        pendingScripts = []
-        for script in scripts {
-            webView.evaluateJavaScript(script, completionHandler: nil)
+        // The page is a local string, so it "finishes" even offline. Only call it ready once
+        // SoundCloud's widget API (api.js) actually loaded.
+        webView.evaluateJavaScript("typeof SC !== 'undefined'") { [weak self] result, error in
+            Self.logScriptError(error)
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                guard (result as? Bool) == true else {
+                    // Keep pendingScripts; they run after the reload.
+                    self.markPageFailed()
+                    return
+                }
+                self.pageReady = true
+                self.pageFailed = false
+                self.stopPathMonitor()
+                if self.errorMessage == Self.offlineMessage {
+                    self.errorMessage = nil
+                }
+                let scripts = self.pendingScripts
+                self.pendingScripts = []
+                for script in scripts {
+                    self.evaluate(script)
+                }
+            }
         }
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        pageFailed = true
+        navigationFailed(error)
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        pageFailed = true
+        navigationFailed(error)
+    }
+
+    /// A newer loadPage() cancels the one in flight; that isn't a failure.
+    private func navigationFailed(_ error: Error) {
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain, nsError.code == NSURLErrorCancelled { return }
+        markPageFailed()
+    }
+
+    /// WebKit's content process crashed or was killed: the widget is gone, so drop the playing
+    /// state (it would otherwise win Auto follow) and rebuild the page.
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        pageReady = false
+        isPlaying = false
+        update(playing: false, position: nil)
+        loadPage()
     }
 }
 

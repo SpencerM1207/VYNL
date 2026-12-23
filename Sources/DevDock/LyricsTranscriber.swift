@@ -1,3 +1,4 @@
+import AppKit
 import AVFoundation
 import Foundation
 import Speech
@@ -35,6 +36,8 @@ final class LyricsTranscriber: ObservableObject {
     @Published private(set) var hearsAudio = true
 
     private static let keptSongs = 20
+    /// Lines kept per song; the oldest go first.
+    private static let maxLines = 200
 
     private var songID: String?
     /// A TranscriptionSession on macOS 26 and later.
@@ -88,10 +91,16 @@ final class LyricsTranscriber: ObservableObject {
         case .listening:
             state = .listening
         case .partial(let text):
+            // Words arriving means sound is too, whatever the silence check thought.
+            hearsAudio = true
             partial = text
         case .final(let text):
+            hearsAudio = true
             if !text.isEmpty {
                 lines.append(text)
+                if lines.count > Self.maxLines {
+                    lines.removeFirst(lines.count - Self.maxLines)
+                }
                 remember(lines, for: id)
             }
             partial = ""
@@ -115,7 +124,7 @@ final class LyricsTranscriber: ObservableObject {
                 saved[savedOrder.removeFirst()] = nil
             }
         }
-        saved[id] = lines
+        saved[id] = lines.count > Self.maxLines ? Array(lines.suffix(Self.maxLines)) : lines
     }
 }
 
@@ -132,6 +141,17 @@ final class TranscriptionSession {
     private var runTask: Task<Void, Never>?
     private var resultsTask: Task<Void, Never>?
     private var isStopped = false
+    /// The speech model's audio format, kept for rebuilding the capture.
+    private var format: AVAudioFormat?
+    /// A pending capture rebuild, so a burst of device changes rebuilds once.
+    private var restartWork: DispatchWorkItem?
+    private var lastStallRestart: Date?
+    private var wakeObserver: NSObjectProtocol?
+
+    /// Wait this long after a device change before rebuilding the capture.
+    private static let restartDelay: TimeInterval = 0.5
+    /// A stalled capture is rebuilt at most this often.
+    private static let stallRestartInterval: TimeInterval = 10
 
     init(onEvent: @escaping (TranscriptionEvent) -> Void) {
         self.onEvent = onEvent
@@ -146,6 +166,12 @@ final class TranscriptionSession {
     func stop() {
         guard !isStopped else { return }
         isStopped = true
+        restartWork?.cancel()
+        restartWork = nil
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+        }
+        wakeObserver = nil
         runTask?.cancel()
         resultsTask?.cancel()
         pump?.stop()
@@ -168,7 +194,9 @@ final class TranscriptionSession {
         do {
             await Self.requestSpeechPermissionIfNeeded()
             guard !isStopped else { return }
-            guard let locale = await Self.transcriptionLocale() else {
+            let locale = await Self.transcriptionLocale()
+            guard !isStopped else { return }
+            guard let locale else {
                 emit(.failed("Writing down lyrics doesn't support this Mac's language yet."))
                 return
             }
@@ -183,17 +211,25 @@ final class TranscriptionSession {
                 try await request.downloadAndInstall()
             }
             guard !isStopped else { return }
-            guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber]) else {
+            let bestFormat = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber])
+            guard !isStopped else { return }
+            guard let format = bestFormat else {
                 emit(.failed("The speech model isn't ready yet. Try again in a minute."))
                 return
             }
+            self.format = format
 
             let (sequence, builder) = AsyncStream.makeStream(of: AnalyzerInput.self)
             let analyzer = SpeechAnalyzer(modules: [transcriber])
             self.analyzer = analyzer
             inputBuilder = builder
             try await analyzer.start(inputSequence: sequence)
-            guard !isStopped else { return }
+            guard !isStopped else {
+                // stop() ran while the analyzer was starting: make sure it's finished.
+                builder.finish()
+                try? await analyzer.finalizeAndFinishThroughEndOfInput()
+                return
+            }
 
             resultsTask = Task { [weak self] in
                 do {
@@ -208,20 +244,88 @@ final class TranscriptionSession {
                 }
             }
 
-            let capture = SystemAudioCapture()
-            try capture.start()
-            self.capture = capture
-            let pump = try AudioPump(capture: capture, outputFormat: format, input: builder) { [weak self] in
-                Task { @MainActor in
-                    self?.emit(.noAudio)
+            try startCapture(format: format, input: builder)
+            // Sleep can leave the capture's devices stale: rebuild it on wake.
+            wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.scheduleRestart()
                 }
             }
-            pump.start()
-            self.pump = pump
             emit(.listening)
         } catch {
             emit(.failed(error.localizedDescription))
         }
+    }
+
+    /// The system audio tap and the pump feeding the analyzer. The capture asks for a rebuild
+    /// when the output device changes or dies or its sample rate changes; the pump does when
+    /// the audio stops arriving.
+    private func startCapture(format: AVAudioFormat, input: AsyncStream<AnalyzerInput>.Continuation) throws {
+        let capture = SystemAudioCapture()
+        capture.onNeedsRestart = { [weak self] in
+            self?.scheduleRestart()
+        }
+        try capture.start()
+        self.capture = capture
+        let pump = try AudioPump(
+            capture: capture,
+            outputFormat: format,
+            input: input,
+            onSilence: { [weak self] in
+                Task { @MainActor in
+                    self?.emit(.noAudio)
+                }
+            },
+            onStall: { [weak self] in
+                Task { @MainActor in
+                    self?.captureStalled()
+                }
+            }
+        )
+        pump.start()
+        self.pump = pump
+    }
+
+    /// Rebuilds the capture and pump half a second after the last request. Lines stay; the
+    /// analyzer keeps running.
+    private func scheduleRestart() {
+        guard !isStopped, capture != nil else { return }
+        restartWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                self?.restartCapture()
+            }
+        }
+        restartWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.restartDelay, execute: work)
+    }
+
+    private func restartCapture() {
+        restartWork = nil
+        guard !isStopped, capture != nil, let format, let inputBuilder else { return }
+        NSLog("VYNL: rebuilding the transcription capture")
+        pump?.stop()
+        pump = nil
+        capture?.stop()
+        capture = nil
+        do {
+            try startCapture(format: format, input: inputBuilder)
+        } catch {
+            emit(.failed(error.localizedDescription))
+        }
+    }
+
+    /// The capture heard audio, then nothing at all for a while: its device likely went away.
+    private func captureStalled() {
+        guard !isStopped else { return }
+        let now = Date()
+        if let lastStallRestart, now.timeIntervalSince(lastStallRestart) < Self.stallRestartInterval {
+            return
+        }
+        lastStallRestart = now
+        scheduleRestart()
     }
 
     private func emit(_ event: TranscriptionEvent) {
@@ -264,6 +368,8 @@ final class AudioPump: @unchecked Sendable {
 
     /// 8 s without sound while listening most likely means no permission.
     private static let silenceTicks = 80
+    /// 3 s of no samples at all after hearing audio means the capture stalled.
+    private static let stallTicks = 30
 
     private let capture: SystemAudioCapture
     private let input: AsyncStream<AnalyzerInput>.Continuation
@@ -271,16 +377,19 @@ final class AudioPump: @unchecked Sendable {
     private let outputFormat: AVAudioFormat
     private let converter: AVAudioConverter
     private let onSilence: @Sendable () -> Void
+    private let onStall: @Sendable () -> Void
     private let queue = DispatchQueue(label: "com.spencermarchant.vynl.transcribe", qos: .userInitiated)
     private var timer: DispatchSourceTimer?
     private var ticks = 0
     private var reportedSilence = false
+    private var emptyTicks = 0
 
     init(
         capture: SystemAudioCapture,
         outputFormat: AVAudioFormat,
         input: AsyncStream<AnalyzerInput>.Continuation,
-        onSilence: @escaping @Sendable () -> Void
+        onSilence: @escaping @Sendable () -> Void,
+        onStall: @escaping @Sendable () -> Void
     ) throws {
         guard let inputFormat = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
@@ -295,6 +404,7 @@ final class AudioPump: @unchecked Sendable {
         self.outputFormat = outputFormat
         self.converter = converter
         self.onSilence = onSilence
+        self.onStall = onStall
     }
 
     func start() {
@@ -324,6 +434,15 @@ final class AudioPump: @unchecked Sendable {
             onSilence()
         }
         let samples = capture.read(maxCount: Int(capture.sampleRate))
+        if samples.isEmpty, capture.hasHeardAudio {
+            emptyTicks += 1
+            if emptyTicks >= Self.stallTicks {
+                emptyTicks = 0
+                onStall()
+            }
+        } else {
+            emptyTicks = 0
+        }
         guard !samples.isEmpty,
               let buffer = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: AVAudioFrameCount(samples.count)),
               let channel = buffer.floatChannelData?[0]
