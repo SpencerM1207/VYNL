@@ -1,10 +1,13 @@
 # Changelog
 
-## Unreleased
+## 1.0.0 (Dec 23, 2026)
+
+The first full release: a reworked EQ with a true Default setting, six tuner themes, and a full bug and performance pass.
 
 ### New
 - **Default EQ setting:** the first preset button is now Default, your Mac's own sound with nothing in between. VYNL doesn't touch the audio at all on Default, and the System Audio Recording prompt only appears once you pick another preset. Each output remembers whether it's on Default or a preset.
 - **Tuner themes:** Settings > Theme has six new looks next to the minimal palettes: Underglow, Flame Job, Candy Import, Chrome Night, Bass Boat and Carbon Drift. Each one changes the record, spectrum, EQ curve and knobs, background, buttons, seek bar and border. The minimal palettes look exactly as before.
+- **Flame Job heat:** flames burn orange, then yellow and white-hot, and turn blue on the tallest peaks.
 - **Theme font and color reset:** the Font menu has a "Theme font" option, and "Reset to theme colors" appears after you change a theme's colors.
 - **Finer EQ controls:** sliders move in 0.1 dB steps, hold Option for fine adjustment, click into place at 0 dB, show their value while you drag or hover, and reset with a double-click. VoiceOver can adjust them too.
 - **Live spectrum on Default:** Settings > Now Playing can keep the spectrum moving on Default. It only listens and doesn't change what you hear.
@@ -27,6 +30,7 @@
 - **Transcription:** pausing the music keeps the lines heard so far on screen, and the capture recovers after an output change, wake or stall.
 - **SoundCloud:** the player waits for the SoundCloud API, reloads when you're back online, recovers from a crashed web page, and the sign-in popup opens on the player's screen.
 - **Quitting:** quitting from Terminal (`pkill VYNL`) now cleans up the EQ and the Now Playing helper.
+- **Carbon Drift flicker:** the peak markers on the LED spectrum no longer flicker, and the carbon record no longer shimmers as it spins.
 
 ## 0.6.1 (Nov 17, 2026)
 

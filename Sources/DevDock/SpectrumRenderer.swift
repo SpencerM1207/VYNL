@@ -139,15 +139,20 @@ enum SpectrumRenderer {
                 ? Int((Double(unit(frame.peaks[column])) * Double(rows)).rounded()) - 1
                 : -1
             for row in 0..<rows {
-                let r = rect(column, row)
-                let cell = Path(roundedRect: r, cornerRadius: corner)
+                let cell = Path(roundedRect: rect(column, row), cornerRadius: corner)
                 if row < lit {
                     zones[zone(row)].addPath(cell)
-                } else if row == peakRow {
-                    peaks.addPath(cell)
                 } else {
                     dim.addPath(cell)
                 }
+            }
+            // The peak is a thin cap on top of its cell, drawn over everything. Swapping the
+            // whole cell's color made the top LED flicker between the meter color and the peak
+            // color whenever the level hovered at the peak.
+            if peakRow >= 0, peakRow < rows {
+                let top = rect(column, peakRow)
+                let cap = CGRect(x: top.minX, y: top.minY, width: top.width, height: min(top.height, max(1, top.height * 0.3)))
+                peaks.addRect(cap)
             }
         }
         context.fill(dim, with: .color(theme.surface(0.06)))
@@ -216,11 +221,12 @@ enum SpectrumRenderer {
                 core.addPath(tongue(x: x, base: base * 0.5, height: height * 0.55, floor: size.height))
             }
         }
-        let meter = theme.meter.isEmpty ? [theme.accent] : theme.meter
+        // Color follows height: short flames stay orange, the tallest peaks burn blue.
+        let heat = !theme.flameHeat.isEmpty ? theme.flameHeat : (theme.meter.isEmpty ? [theme.accent] : theme.meter)
         context.fill(
             outer,
             with: .linearGradient(
-                Gradient(colors: meter),
+                Gradient(colors: heat),
                 startPoint: CGPoint(x: 0, y: size.height),
                 endPoint: CGPoint(x: 0, y: size.height * 0.1)
             )

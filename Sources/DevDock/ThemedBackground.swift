@@ -333,19 +333,30 @@ enum TextureCache {
     }
 
     /// An 8 x 8 twill weave.
-    static let carbonTwill: NSImage = makeTile(size: CGSize(width: 8, height: 8)) { _ in
-        NSColor(white: 0.07, alpha: 1).setFill()
-        NSRect(x: 0, y: 0, width: 8, height: 8).fill()
-        // Four 4 x 2 strands, alternating direction, each lit along one edge.
-        for (index, rect) in [
-            NSRect(x: 0, y: 0, width: 4, height: 2), NSRect(x: 4, y: 2, width: 4, height: 2),
-            NSRect(x: 0, y: 4, width: 4, height: 2), NSRect(x: 4, y: 6, width: 4, height: 2),
-        ].enumerated() {
-            let gradient = NSGradient(colors: [NSColor(white: 0.16, alpha: 1), NSColor(white: 0.09, alpha: 1)])
-            gradient?.draw(in: rect, angle: index % 2 == 0 ? 90 : 0)
-            let cross = NSRect(x: rect.minX < 4 ? 4 : 0, y: rect.minY, width: 4, height: 2)
-            let other = NSGradient(colors: [NSColor(white: 0.11, alpha: 1), NSColor(white: 0.05, alpha: 1)])
-            other?.draw(in: cross, angle: index % 2 == 0 ? 0 : 90)
+    static let carbonTwill: NSImage = twill(unit: 1, light: (0.16, 0.09), dark: (0.11, 0.05))
+
+    /// The record's weave: twice as coarse and lower in contrast. The fine background weave
+    /// shimmers when it turns, because its 2 pt strands fall between pixels at every angle.
+    static let carbonTwillSpinning: NSImage = twill(unit: 2, light: (0.14, 0.10), dark: (0.11, 0.07))
+
+    /// A twill tile of four strands, alternating direction, each lit along one edge. `unit`
+    /// scales the 8 x 8 pt base tile.
+    private static func twill(unit: CGFloat, light: (CGFloat, CGFloat), dark: (CGFloat, CGFloat)) -> NSImage {
+        let side = 8 * unit
+        return makeTile(size: CGSize(width: side, height: side)) { _ in
+            NSColor(white: 0.07, alpha: 1).setFill()
+            NSRect(x: 0, y: 0, width: side, height: side).fill()
+            let w = 4 * unit, h = 2 * unit
+            for (index, rect) in [
+                NSRect(x: 0, y: 0, width: w, height: h), NSRect(x: w, y: h, width: w, height: h),
+                NSRect(x: 0, y: 2 * h, width: w, height: h), NSRect(x: w, y: 3 * h, width: w, height: h),
+            ].enumerated() {
+                let gradient = NSGradient(colors: [NSColor(white: light.0, alpha: 1), NSColor(white: light.1, alpha: 1)])
+                gradient?.draw(in: rect, angle: index % 2 == 0 ? 90 : 0)
+                let cross = NSRect(x: rect.minX < w ? w : 0, y: rect.minY, width: w, height: h)
+                let other = NSGradient(colors: [NSColor(white: dark.0, alpha: 1), NSColor(white: dark.1, alpha: 1)])
+                other?.draw(in: cross, angle: index % 2 == 0 ? 0 : 90)
+            }
         }
     }
 
@@ -364,7 +375,7 @@ enum TextureCache {
         rep.size = CGSize(width: side, height: side)
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
-        NSColor(patternImage: carbonTwill).setFill()
+        NSColor(patternImage: carbonTwillSpinning).setFill()
         NSRect(x: 0, y: 0, width: side, height: side).fill()
         NSGraphicsContext.restoreGraphicsState()
         let image = rep.cgImage

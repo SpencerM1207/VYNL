@@ -87,6 +87,8 @@ extension RecordLayerView {
             let weave = CALayer()
             weave.frame = local
             weave.contents = TextureCache.carbonDisc(side: side, scale: window?.backingScaleFactor ?? 2)
+            // Mipmapped sampling keeps the turning weave from crawling.
+            weave.minificationFilter = .trilinear
             weave.mask = circleMask(local)
             finishLayer.addSublayer(weave)
             grooveLayer.strokeColor = NSColor(white: 1, alpha: 0.05).cgColor

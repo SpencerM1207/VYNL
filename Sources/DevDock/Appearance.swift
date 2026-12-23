@@ -63,6 +63,8 @@ struct DevDockTheme: Equatable {
     var backdrop: [Color]
     /// Chrome highlights and shadows, light to dark.
     var chrome: [Color]
+    /// Flame-spectrum colors from base to the tallest tip; empty means `meter`.
+    var flameHeat: [Color] = []
     /// PostScript name of the display face; nil uses `font()`.
     var displayFontName: String?
     /// Body family and mono face for the "theme" font setting; nil uses the system fonts.
@@ -139,6 +141,7 @@ struct DevDockTheme: Equatable {
             chromeHex = chromeNormalized
             chrome = chromeNormalized.compactMap(HexColor.color)
         }
+        flameHeat = palette.flameHeat.compactMap(HexColor.color)
         displayFontName = FontResolver.isAvailable(definition.displayFont) ? definition.displayFont : nil
         bodyFamily = FontResolver.isAvailable(definition.bodyFamily) ? definition.bodyFamily : nil
         monoFontName = definition.monoFont.flatMap { FontResolver.isAvailable($0) ? $0 : nil }

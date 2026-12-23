@@ -57,7 +57,9 @@ enum ThemeCatalog {
             glow: "#FF8A00",
             onAccent: "#1A0A00",
             meter: ["#E3170A", "#FF8A00", "#FFE45C"],
-            backdrop: ["#1A0D06", "#0D0A08"]
+            backdrop: ["#1A0D06", "#0D0A08"],
+            // Orange at the base, through yellow and white-hot, to blue on the tallest peaks.
+            flameHeat: ["#FF5A0A", "#FF8A00", "#FFC23D", "#FFE9B0", "#7FBFFF", "#2F6BFF"]
         ),
         displayFont: "Phosphate-Solid",
         bodyFamily: "Futura",

@@ -105,6 +105,8 @@ struct ThemePalette: Equatable {
     var meter: [String] = []
     var backdrop: [String] = []
     var chrome: [String] = []
+    /// Flame colors from the base of the flame to the tallest tip. Empty uses `meter`.
+    var flameHeat: [String] = []
 }
 
 /// One tuner theme: original names and procedural art only.
