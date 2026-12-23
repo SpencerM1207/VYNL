@@ -113,6 +113,10 @@ struct AppearanceView: View {
                     .opacity(dock.showsLyrics ? 1 : 0.4)
                 }
 
+                section("Theme") {
+                    ThemePickerView(appearance: appearance)
+                }
+
                 section("Background") {
                     row("Clear") {
                         Toggle("Clear background", isOn: $appearance.clearBackground)
@@ -136,6 +140,8 @@ struct AppearanceView: View {
                 section("Font") {
                     row("Family") {
                         Picker("Font", selection: $appearance.fontChoice) {
+                            Text(appearance.themeID == .minimal ? "Theme font (System)" : "Theme font").tag("theme")
+                            Divider()
                             Text("System").tag("system")
                             Text("Rounded").tag("rounded")
                             Text("Serif").tag("serif")
@@ -157,10 +163,23 @@ struct AppearanceView: View {
                 }
 
                 section("Colors") {
+                    Text("Fine-tune the current theme")
+                        .font(theme.font(10))
+                        .foregroundStyle(theme.textSecondary)
                     HexColorField(label: "Accent", hex: $appearance.accentHex, onSampling: setSampling)
                     HexColorField(label: "Background", hex: $appearance.backgroundHex, onSampling: setSampling)
                     HexColorField(label: "Text", hex: $appearance.textHex, onSampling: setSampling)
-                    presetRow
+                    if let definition = appearance.themeDefinition, appearance.isModified(definition) {
+                        HStack {
+                            Spacer()
+                            Button("Reset to theme colors") {
+                                appearance.resetColors(to: definition)
+                            }
+                            .buttonStyle(.plain)
+                            .font(theme.font(10, .semibold))
+                            .foregroundStyle(theme.accent)
+                        }
+                    }
                 }
 
                 HStack {
@@ -189,51 +208,6 @@ struct AppearanceView: View {
         }
     }
 
-    private var presetRow: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("Palettes")
-                .font(theme.font(10, .medium))
-                .foregroundStyle(theme.textSecondary)
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 3), spacing: 6) {
-                ForEach(ThemePreset.all) { preset in
-                    let selected = HexColor.normalize(appearance.accentHex) == preset.accent
-                        && HexColor.normalize(appearance.backgroundHex) == preset.background
-                    Button {
-                        appearance.apply(preset)
-                    } label: {
-                        HStack(spacing: 6) {
-                            HStack(spacing: 0) {
-                                swatch(preset.background)
-                                swatch(preset.accent)
-                                swatch(preset.text)
-                            }
-                            .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
-                            Text(preset.name)
-                                .font(theme.font(10, .medium))
-                                .lineLimit(1)
-                                .foregroundStyle(selected ? theme.accent : theme.textPrimary)
-                            Spacer(minLength: 0)
-                        }
-                        .padding(.horizontal, 7)
-                        .frame(height: 24)
-                        .background(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(selected ? theme.accent.opacity(0.12) : Color.white.opacity(0.05))
-                        )
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-        }
-    }
-
-    private func swatch(_ hex: String) -> some View {
-        Rectangle()
-            .fill(HexColor.color(hex) ?? .clear)
-            .frame(width: 8, height: 14)
-    }
-
     /// The eyedropper's click lands outside VYNL, which would close the player, so keep it
     /// open while sampling and a moment after.
     private func setSampling(_ active: Bool) {
@@ -247,7 +221,7 @@ struct AppearanceView: View {
     private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(title.uppercased())
-                .font(theme.font(9, .semibold))
+                .font(theme.display(9, .semibold))
                 .tracking(1.1)
                 .foregroundStyle(theme.textSecondary)
             content()
@@ -301,7 +275,7 @@ struct HexColorField: View {
                 .frame(width: 20, height: 20)
                 .overlay(
                     RoundedRectangle(cornerRadius: 4, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.2))
+                        .strokeBorder(theme.surface(0.2))
                 )
             TextField("#RRGGBB", text: $draft)
                 .textFieldStyle(.plain)
@@ -309,10 +283,10 @@ struct HexColorField: View {
                 .foregroundStyle(theme.textPrimary)
                 .padding(.horizontal, 8)
                 .frame(width: 110, height: 24)
-                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.white.opacity(0.06)))
+                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(theme.surface(0.06)))
                 .overlay(
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .strokeBorder(valid ? Color.white.opacity(0.08) : Color.orange.opacity(0.7))
+                        .strokeBorder(valid ? theme.surface(0.08) : theme.warning.opacity(0.7))
                 )
                 .onSubmit {
                     draft = HexColor.normalize(draft) ?? hex
@@ -322,7 +296,7 @@ struct HexColorField: View {
                     .font(theme.font(11, .medium))
                     .foregroundStyle(theme.textSecondary)
                     .frame(width: 24, height: 24)
-                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.white.opacity(0.06)))
+                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(theme.surface(0.06)))
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)

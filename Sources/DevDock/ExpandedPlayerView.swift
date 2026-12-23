@@ -22,6 +22,7 @@ struct ExpandedPlayerView: View {
     @ObservedObject var appearance: AppearanceSettings
     let lyrics: LyricsController
     let onCollapse: () -> Void
+    @ObservedObject private var motion = MotionMonitor.shared
 
     var body: some View {
         // Fixed widths, aligned away from the lyrics: while the panel grows, the lyrics slide in
@@ -48,10 +49,7 @@ struct ExpandedPlayerView: View {
         )
         .background(background)
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(theme.accent.opacity(0.18))
-        )
+        .overlay(ThemedBorder(cornerRadius: 16))
         .environment(\.colorScheme, .dark)
     }
 
@@ -67,7 +65,7 @@ struct ExpandedPlayerView: View {
 
     private var columnDivider: some View {
         Rectangle()
-            .fill(Color.white.opacity(0.06))
+            .fill(theme.surface(0.06))
             .frame(width: 1)
             .padding(.vertical, 16)
     }
@@ -79,7 +77,7 @@ struct ExpandedPlayerView: View {
             case .player:
                 nowPlayingSection
                 Rectangle()
-                    .fill(Color.white.opacity(0.06))
+                    .fill(theme.surface(0.06))
                     .frame(height: 1)
                 EQSection(eq: eq, spectrum: spectrum)
                 Spacer(minLength: 0)
@@ -100,19 +98,21 @@ struct ExpandedPlayerView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 
-    /// Clear: nothing behind the content. Otherwise the blur with the tint at the chosen opacity.
-    @ViewBuilder
+    /// Clear: nothing behind the content. Otherwise the blur with the tint at the chosen opacity,
+    /// plus the tuner theme's decorations.
     private var background: some View {
-        if appearance.clearBackground {
-            // Invisible, but not fully transparent: macOS sends clicks on fully transparent
-            // pixels to the window behind, which would close the player.
-            Color.black.opacity(0.02)
-        } else {
-            ZStack {
-                VisualEffectBackground()
-                theme.background.opacity(appearance.backgroundOpacity)
-            }
-        }
+        ThemedBackground(
+            clear: appearance.clearBackground,
+            opacity: appearance.backgroundOpacity,
+            animated: decorativeMotion && (nowPlaying.info?.isPlaying ?? false),
+            spectrum: decorativeMotion ? spectrum : nil
+        )
+    }
+
+    /// Breathing glows and audio-reactive touches: only while the player is open and neither
+    /// Reduce Motion nor Low Power Mode is on.
+    private var decorativeMotion: Bool {
+        dock.isExpanded && motion.decorativeAllowed
     }
 
     /// Tabs, pin and collapse. Clicking the bar's background collapses, like clicking the record.
@@ -172,13 +172,11 @@ struct ExpandedPlayerView: View {
             dock.mode = mode
         } label: {
             Text(title.uppercased())
-                .font(theme.font(9, .semibold))
+                .font(theme.display(9, .semibold))
                 .tracking(1.1)
-                .foregroundStyle(selected ? theme.accent : theme.textSecondary)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
-                .background(Capsule().fill(selected ? theme.accent.opacity(0.12) : Color.clear))
-                .contentShape(Capsule())
+                .themedPill(.tab, on: selected)
         }
         .buttonStyle(.plain)
     }
@@ -191,14 +189,16 @@ struct ExpandedPlayerView: View {
                     artwork: info?.artwork,
                     artworkKey: info?.artworkKey ?? -1,
                     isSpinning: info?.isPlaying ?? false,
-                    accentHex: theme.accentHex
+                    look: theme.recordLook,
+                    songID: songIdentity(info),
+                    spectrum: decorativeMotion ? spectrum : nil
                 )
                 .frame(width: 118, height: 118)
                 .opacity(info == nil ? 0.5 : 1)
 
                 VStack(alignment: .leading, spacing: 5) {
                     MarqueeText(text: info?.title ?? "Nothing playing", isActive: info?.isPlaying ?? false)
-                        .font(theme.font(15, .semibold))
+                        .font(theme.display(15, .semibold))
                         .foregroundStyle(theme.textPrimary)
                     if info == nil && nowPlaying.followed != .auto {
                         followedEmptyState
@@ -379,21 +379,8 @@ struct SeekBar: View {
             VStack(spacing: 4) {
                 GeometryReader { geometry in
                     let width = max(geometry.size.width, 1)
-                    ZStack(alignment: .leading) {
-                        Capsule()
-                            .fill(Color.white.opacity(0.1))
-                            .frame(height: 4)
-                        Capsule()
-                            .fill(theme.accent)
-                            .frame(width: max(4, width * fraction), height: 4)
-                            .shadow(color: theme.accent.opacity(0.6), radius: 4)
-                        Circle()
-                            .fill(theme.accent)
-                            .frame(width: 10, height: 10)
-                            .shadow(color: theme.accent.opacity(0.8), radius: 5)
-                            .offset(x: width * fraction - 5)
-                    }
-                    .frame(maxHeight: .infinity)
+                    ThemedSeekTrack(width: width, fraction: fraction)
+                        .frame(maxHeight: .infinity)
                     .contentShape(Rectangle())
                     .gesture(
                         DragGesture(minimumDistance: 0)

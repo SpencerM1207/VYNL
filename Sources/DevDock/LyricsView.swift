@@ -222,7 +222,7 @@ private struct SyncedLyricsView: View {
             Text(line.text)
                 .font(theme.font(18, .bold))
                 .foregroundStyle(color(for: state, hovered: hovered))
-                .shadow(color: state == .current ? theme.accent.opacity(0.4) : .clear, radius: 10)
+                .shadow(color: state == .current ? theme.glow.opacity(0.4) : .clear, radius: 10)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
@@ -397,7 +397,7 @@ private struct TimingBar: View {
             }
         }
         .padding(8)
-        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.white.opacity(0.05)))
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(theme.surface(0.05)))
     }
 
     private func pill(
@@ -419,7 +419,7 @@ private struct TimingBar: View {
             .foregroundStyle(prominent ? theme.accent : theme.textPrimary)
             .padding(.horizontal, 8)
             .frame(height: 22)
-            .background(Capsule().fill(prominent ? theme.accent.opacity(0.14) : Color.white.opacity(0.08)))
+            .background(Capsule().fill(prominent ? theme.accent.opacity(0.14) : theme.surface(0.08)))
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
@@ -587,7 +587,7 @@ private struct TranscriptPartialLine: View {
             Text(partial)
                 .font(theme.font(18, .bold))
                 .foregroundStyle(theme.text)
-                .shadow(color: theme.accent.opacity(0.4), radius: 10)
+                .shadow(color: theme.glow.opacity(0.4), radius: 10)
                 .fixedSize(horizontal: false, vertical: true)
         } else if !hasLines {
             Text(hearsAudio ? "Listening…" : "No sound is reaching VYNL. Allow it in System Settings > Privacy & Security > Screen & System Audio Recording.")

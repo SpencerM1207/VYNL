@@ -23,13 +23,10 @@ struct InfoChip: View {
                     .opacity(0.7)
             }
         }
-        .font(theme.font(10, .medium))
-        .foregroundStyle(highlighted ? theme.accent : theme.textSecondary)
+        .font(theme.controlFont(10, .medium))
         .padding(.horizontal, 7)
         .padding(.vertical, 3)
-        .background(Capsule().fill(highlighted ? theme.accent.opacity(0.12) : Color.white.opacity(0.06)))
-        .overlay(Capsule().strokeBorder(highlighted ? theme.accent.opacity(0.3) : Color.white.opacity(0.08)))
-        .contentShape(Capsule())
+        .themedPill(.chip, on: highlighted)
     }
 }
 

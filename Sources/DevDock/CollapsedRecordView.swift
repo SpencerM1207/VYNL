@@ -19,7 +19,8 @@ struct CollapsedRecordView: View {
                 artwork: info?.artwork,
                 artworkKey: info?.artworkKey ?? -1,
                 isSpinning: info?.isPlaying ?? false,
-                accentHex: theme.accentHex
+                look: theme.recordLook,
+                songID: songIdentity(info)
             )
             .padding(5)
             .opacity(info == nil ? 0.45 : 1)
@@ -31,7 +32,8 @@ struct CollapsedRecordView: View {
     }
 }
 
-/// Song progress as a thin glowing ring.
+/// Song progress as a thin glowing ring (or the tuner theme's neon, gradient or tach ring),
+/// updated once a second.
 struct ProgressRing: View {
     @Environment(\.theme) private var theme
     let info: NowPlayingInfo?
@@ -39,14 +41,45 @@ struct ProgressRing: View {
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
             let progress = Self.progress(of: info, at: context.date)
-            ZStack {
-                Circle()
-                    .stroke(Color.white.opacity(0.08), lineWidth: 2)
-                Circle()
-                    .trim(from: 0, to: progress)
-                    .stroke(theme.accent, style: StrokeStyle(lineWidth: 2, lineCap: .round))
-                    .rotationEffect(.degrees(-90))
-                    .shadow(color: theme.accent.opacity(0.6), radius: 3)
+            switch theme.style.progressRing {
+            case .thin:
+                ZStack {
+                    Circle()
+                        .stroke(theme.surface(0.08), lineWidth: 2)
+                    Circle()
+                        .trim(from: 0, to: progress)
+                        .stroke(theme.accent, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
+                        .shadow(color: theme.accent.opacity(0.6), radius: 3)
+                }
+            case .neonDouble:
+                ZStack {
+                    Circle()
+                        .inset(by: 3)
+                        .stroke(theme.accent2.opacity(0.35), lineWidth: 1)
+                    Circle()
+                        .stroke(theme.surface(0.08), lineWidth: 2)
+                    Circle()
+                        .trim(from: 0, to: progress)
+                        .stroke(theme.accent, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
+                        .shadow(color: theme.glow.opacity(0.9), radius: 4)
+                }
+            case .gradient:
+                ZStack {
+                    Circle()
+                        .stroke(theme.surface(0.08), lineWidth: 2)
+                    Circle()
+                        .trim(from: 0, to: progress)
+                        .stroke(
+                            AngularGradient(colors: theme.meter + [theme.meter.first ?? theme.accent], center: .center),
+                            style: StrokeStyle(lineWidth: 2.5, lineCap: .round)
+                        )
+                        .rotationEffect(.degrees(-90))
+                        .shadow(color: theme.glow.opacity(0.6), radius: 3)
+                }
+            case .tach:
+                TachRing(progress: progress)
             }
         }
     }
@@ -54,5 +87,47 @@ struct ProgressRing: View {
     private static func progress(of info: NowPlayingInfo?, at date: Date) -> CGFloat {
         guard let info, info.duration > 0 else { return 0 }
         return CGFloat(min(max(info.currentElapsed(at: date) / info.duration, 0), 1))
+    }
+}
+
+/// 24 tachometer ticks around the record, lit up to the song's progress: two paths.
+private struct TachRing: View {
+    @Environment(\.theme) private var theme
+    let progress: CGFloat
+
+    static let ticks = 24
+
+    var body: some View {
+        let lit = theme.accent
+        let unlit = theme.surface(0.15)
+        let glow = theme.glow
+        let progress = progress.isFinite ? min(max(progress, 0), 1) : 0
+        Canvas { context, size in
+            let center = CGPoint(x: size.width / 2, y: size.height / 2)
+            let outer = min(size.width, size.height) / 2 - 0.5
+            let inner = outer - 3
+            let litCount = Int((progress * CGFloat(Self.ticks)).rounded(.down))
+            var on = Path()
+            var off = Path()
+            for i in 0..<Self.ticks {
+                // Clockwise from 12 o'clock.
+                let angle = -Double.pi / 2 + Double(i) / Double(Self.ticks) * 2 * Double.pi
+                let direction = CGPoint(x: cos(angle), y: sin(angle))
+                let start = CGPoint(x: center.x + direction.x * inner, y: center.y + direction.y * inner)
+                let end = CGPoint(x: center.x + direction.x * outer, y: center.y + direction.y * outer)
+                if i < litCount {
+                    on.move(to: start)
+                    on.addLine(to: end)
+                } else {
+                    off.move(to: start)
+                    off.addLine(to: end)
+                }
+            }
+            let style = StrokeStyle(lineWidth: 1.5, lineCap: .round)
+            context.stroke(off, with: .color(unlit), style: style)
+            var glowing = context
+            glowing.addFilter(.shadow(color: glow.opacity(0.8), radius: 2.5))
+            glowing.stroke(on, with: .color(lit), style: style)
+        }
     }
 }

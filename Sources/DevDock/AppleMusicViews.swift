@@ -244,10 +244,10 @@ struct AppleMusicPane: View {
         }
         .padding(.horizontal, 10)
         .frame(height: 30)
-        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.white.opacity(0.06)))
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(theme.surface(0.06)))
         .overlay(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(searchFocused ? theme.accent.opacity(0.5) : Color.white.opacity(0.08))
+                .strokeBorder(searchFocused ? theme.accent.opacity(0.5) : theme.surface(0.08))
         )
     }
 
@@ -259,7 +259,7 @@ struct AppleMusicPane: View {
         case .failed(let message):
             Text(message)
                 .font(theme.font(11))
-                .foregroundStyle(Color.orange.opacity(0.9))
+                .foregroundStyle(theme.warning.opacity(0.9))
                 .fixedSize(horizontal: false, vertical: true)
         case .searching where search.library.isEmpty && search.catalog.isEmpty:
             hint("Searching…")
@@ -315,7 +315,7 @@ struct AppleMusicPane: View {
         if let message = search.libraryMessage {
             Text(message)
                 .font(theme.font(10))
-                .foregroundStyle(Color.orange.opacity(0.9))
+                .foregroundStyle(theme.warning.opacity(0.9))
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.vertical, 4)
         }
@@ -360,7 +360,7 @@ private struct AppleMusicRow: View {
                         image.resizable().scaledToFill()
                     } else {
                         Rectangle()
-                            .fill(Color.white.opacity(0.08))
+                            .fill(theme.surface(0.08))
                             .overlay(
                                 Image(systemName: "music.note")
                                     .font(theme.font(11))
@@ -391,7 +391,7 @@ private struct AppleMusicRow: View {
                         .foregroundStyle(theme.textSecondary)
                         .padding(.horizontal, 5)
                         .padding(.vertical, 2)
-                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.15)))
+                        .overlay(Capsule().strokeBorder(theme.surface(0.15)))
                         .help("Opens in the Music app")
                 }
                 if duration > 0 {
@@ -404,7 +404,7 @@ private struct AppleMusicRow: View {
             .padding(.vertical, 5)
             .background(
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(isCurrent ? theme.accent.opacity(0.12) : Color.white.opacity(hovering ? 0.05 : 0))
+                    .fill(isCurrent ? theme.accent.opacity(0.12) : theme.surface(hovering ? 0.05 : 0))
             )
             .contentShape(Rectangle())
         }

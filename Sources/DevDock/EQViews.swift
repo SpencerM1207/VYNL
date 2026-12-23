@@ -58,14 +58,14 @@ enum EQGeometry {
     }
 }
 
-/// The few colors the EQ needs beyond the accent and text. Kept in one place so they can move to
-/// the theme's own tokens (onAccent, surface, warning) in one edit.
+/// The few colors the EQ needs beyond the accent and text, from the theme's tokens (for the
+/// minimal palettes they're the same black, white and orange as before).
 private extension DevDockTheme {
     /// Text and marks drawn on an accent fill.
-    var eqOnAccent: Color { Color.black }
-    /// A faint wash of the text color for tracks, grid lines and idle buttons.
-    func eqSurface(_ opacity: Double) -> Color { Color.white.opacity(opacity) }
-    var eqWarning: Color { Color.orange }
+    var eqOnAccent: Color { onAccent }
+    /// A faint wash for tracks, grid lines and idle buttons.
+    func eqSurface(_ opacity: Double) -> Color { surface(opacity) }
+    var eqWarning: Color { warning }
 }
 
 /// The EQ block: header with the on/off switch, the band graph, preset buttons, status line.
@@ -84,7 +84,7 @@ struct EQSection: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 Text("Equalizer")
-                    .font(theme.font(12, .semibold))
+                    .font(theme.display(12, .semibold))
                     .foregroundStyle(theme.textPrimary)
                 Text(eq.preset.title)
                     .font(theme.font(10, .medium))
@@ -129,15 +129,10 @@ struct EQSection: View {
                         }
                     } label: {
                         Text(preset.title)
-                            .font(theme.font(10, .semibold))
+                            .font(theme.controlFont(10, .semibold))
                             .frame(maxWidth: .infinity)
                             .frame(height: 22)
-                            .foregroundStyle(selected ? theme.eqOnAccent : theme.textSecondary)
-                            .background(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .fill(selected ? theme.accent : theme.eqSurface(0.05))
-                            )
-                            .contentShape(Rectangle())
+                            .themedPill(.preset, on: selected)
                     }
                     .buttonStyle(.plain)
                 }
@@ -170,7 +165,7 @@ struct EQGraph: View {
                     }
                     .stroke(theme.eqSurface(0.08), style: StrokeStyle(lineWidth: 1, dash: [3, 4]))
 
-                    SpectrumGlow(spectrum: spectrum)
+                    SpectrumView(spectrum: spectrum)
 
                     EQCurve(
                         values: eq.response,
@@ -271,7 +266,8 @@ struct EQCurveShape: Shape {
     }
 }
 
-/// The glowing line: what the filters really do, not a sketch through the knobs.
+/// The line: what the filters really do, not a sketch through the knobs. Today's glowing line,
+/// or the tuner theme's neon tube or chrome wire.
 struct EQCurve: View {
     @Environment(\.theme) private var theme
     let values: [Float]
@@ -284,46 +280,67 @@ struct EQCurve: View {
             frequencies: frequencies,
             maxGain: Double(maxGain)
         )
-        ZStack {
-            shape
-                .stroke(theme.accent.opacity(0.7), lineWidth: 4)
-                .blur(radius: 6)
-            shape
-                .stroke(theme.accent, lineWidth: 1.6)
+        let tint = theme.tint(theme.style.curveTint)
+        Group {
+            switch theme.style.curve {
+            case .glowLine:
+                ZStack {
+                    shape
+                        .stroke(tint.opacity(0.7), lineWidth: 4)
+                        .blur(radius: 6)
+                    shape
+                        .stroke(tint, lineWidth: 1.6)
+                }
+            case .neonTube:
+                ZStack {
+                    shape
+                        .stroke(theme.glow.opacity(0.22), style: StrokeStyle(lineWidth: 7, lineCap: .round, lineJoin: .round))
+                    shape
+                        .stroke(tint.opacity(0.75), style: StrokeStyle(lineWidth: 3.2, lineCap: .round, lineJoin: .round))
+                    shape
+                        .stroke(theme.text.opacity(0.9), style: StrokeStyle(lineWidth: 1.1, lineCap: .round, lineJoin: .round))
+                }
+            case .chromeWire:
+                ZStack {
+                    shape
+                        .stroke(theme.onAccent.opacity(0.6), style: StrokeStyle(lineWidth: 3.6, lineCap: .round, lineJoin: .round))
+                    shape
+                        .stroke(
+                            LinearGradient(colors: theme.chrome, startPoint: .top, endPoint: .bottom),
+                            style: StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round)
+                        )
+                }
+            }
         }
         .allowsHitTesting(false)
     }
 }
 
-/// The live spectrum as a soft filled glow. The only view that redraws at 30 fps.
-struct SpectrumGlow: View {
+/// The live spectrum, drawn by `SpectrumRenderer` in the theme's style. The only view that
+/// redraws at 30 fps. With no live frame it draws the idle look (everything at level 0).
+struct SpectrumView: View {
     @Environment(\.theme) private var theme
     @ObservedObject var spectrum: SpectrumAnalyzer
+    @ObservedObject private var motion = MotionMonitor.shared
 
     var body: some View {
-        Canvas { context, size in
-            let levels = spectrum.frame.levels
-            guard levels.count > 1 else { return }
-            let count = CGFloat(levels.count)
-            func y(_ level: Float) -> CGFloat {
-                size.height - CGFloat(level) * size.height * 0.9
-            }
-            var path = Path()
-            path.move(to: CGPoint(x: 0, y: size.height))
-            path.addLine(to: CGPoint(x: 0, y: y(levels[0])))
-            for (index, level) in levels.enumerated() {
-                path.addLine(to: CGPoint(x: (CGFloat(index) + 0.5) / count * size.width, y: y(level)))
-            }
-            path.addLine(to: CGPoint(x: size.width, y: y(levels[levels.count - 1])))
-            path.addLine(to: CGPoint(x: size.width, y: size.height))
-            path.closeSubpath()
-            let gradient = Gradient(colors: [theme.accent.opacity(0.35), theme.accent.opacity(0.02)])
-            context.fill(
-                path,
-                with: .linearGradient(gradient, startPoint: .zero, endPoint: CGPoint(x: 0, y: size.height))
+        let canvas = Canvas { context, size in
+            SpectrumRenderer.draw(
+                &context,
+                size: size,
+                frame: spectrum.frame,
+                theme: theme,
+                motion: motion.decorativeAllowed
             )
         }
-        .blur(radius: 1.5)
+        Group {
+            if theme.style.spectrum == .glow {
+                // Today's soft glow keeps its blur; the tuner styles never blur.
+                canvas.blur(radius: 1.5)
+            } else {
+                canvas
+            }
+        }
         .allowsHitTesting(false)
     }
 }
@@ -371,11 +388,19 @@ struct EQBandSlider: View {
                     .fill(theme.eqSurface(0.08))
                     .frame(width: 3, height: height)
                     .position(x: centerX, y: middle)
-                // Fill from 0 dB to the value.
-                Capsule()
-                    .fill(theme.accent.opacity(0.85))
-                    .frame(width: 3, height: max(abs(y - middle), 1))
-                    .position(x: centerX, y: (y + middle) / 2)
+                // Fill from 0 dB to the value: the accent, or the meter colors in tuner themes.
+                if theme.isMinimal {
+                    Capsule()
+                        .fill(theme.accent.opacity(0.85))
+                        .frame(width: 3, height: max(abs(y - middle), 1))
+                        .position(x: centerX, y: (y + middle) / 2)
+                } else {
+                    Capsule()
+                        .fill(LinearGradient(colors: theme.meter, startPoint: value >= 0 ? .bottom : .top, endPoint: value >= 0 ? .top : .bottom))
+                        .opacity(0.85)
+                        .frame(width: 3, height: max(abs(y - middle), 1))
+                        .position(x: centerX, y: (y + middle) / 2)
+                }
                 knob
                     .position(x: centerX, y: y)
                 if isDragging || isHovering {
@@ -460,17 +485,46 @@ struct EQBandSlider: View {
     /// The `.animation` sits below `.position` (applied by the caller), so only the swell and
     /// halo animate on grab; the knob's position follows the pointer instantly.
     private var knob: some View {
-        ZStack {
+        let tint = theme.tint(theme.style.knobTint)
+        let size = EQGeometry.knobSize
+        return ZStack {
             Circle()
-                .stroke(theme.accent.opacity(0.45), lineWidth: 1)
-                .frame(width: EQGeometry.knobSize * 2.2, height: EQGeometry.knobSize * 2.2)
+                .stroke(tint.opacity(0.45), lineWidth: 1)
+                .frame(width: size * 2.2, height: size * 2.2)
                 .scaleEffect(isDragging ? 1 : 0.4)
                 .opacity(isDragging ? 1 : 0)
-            Circle()
-                .fill(theme.accent)
-                .frame(width: EQGeometry.knobSize, height: EQGeometry.knobSize)
-                .shadow(color: theme.accent.opacity(isDragging ? 1 : 0.9), radius: isDragging ? 8 : 4)
-                .scaleEffect(isDragging ? 1.35 : 1)
+            Group {
+                switch theme.style.knob {
+                case .dot:
+                    Circle()
+                        .fill(tint)
+                        .frame(width: size, height: size)
+                        .shadow(color: tint.opacity(isDragging ? 1 : 0.9), radius: isDragging ? 8 : 4)
+                case .chrome:
+                    Circle()
+                        .fill(LinearGradient(colors: theme.chrome, startPoint: .topLeading, endPoint: .bottomTrailing))
+                        .overlay(Circle().strokeBorder(theme.onAccent.opacity(0.5), lineWidth: 0.5))
+                        .overlay(Circle().fill(tint).frame(width: 3.5, height: 3.5))
+                        .frame(width: size, height: size)
+                        .shadow(color: theme.glow.opacity(isDragging ? 0.9 : 0.35), radius: isDragging ? 7 : 3)
+                case .led:
+                    RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                        .fill(tint)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                                .strokeBorder(theme.surface(0.35), lineWidth: 0.5)
+                        )
+                        .frame(width: size, height: size * 0.66)
+                        .shadow(color: theme.glow.opacity(isDragging ? 1 : 0.9), radius: isDragging ? 8 : 4)
+                case .ring:
+                    Circle()
+                        .fill(theme.background)
+                        .overlay(Circle().strokeBorder(tint, lineWidth: 2))
+                        .frame(width: size, height: size)
+                        .shadow(color: theme.glow.opacity(isDragging ? 1 : 0.9), radius: isDragging ? 8 : 4)
+                }
+            }
+            .scaleEffect(isDragging ? 1.35 : 1)
         }
         .animation(reduceMotion ? nil : EQMotion.grab, value: isDragging)
     }

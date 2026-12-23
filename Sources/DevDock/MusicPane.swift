@@ -63,8 +63,8 @@ struct MusicPane: View {
             }
         }
         .padding(3)
-        .background(Capsule().fill(Color.white.opacity(0.05)))
-        .overlay(Capsule().strokeBorder(Color.white.opacity(0.08)))
+        .background(Capsule().fill(theme.surface(0.05)))
+        .overlay(Capsule().strokeBorder(theme.surface(0.08)))
     }
 
     static func isInstalled(_ bundleID: String) -> Bool {

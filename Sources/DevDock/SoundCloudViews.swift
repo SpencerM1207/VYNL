@@ -52,7 +52,7 @@ struct SoundCloudSearchView: View {
             if let error = player.errorMessage {
                 Text(error)
                     .font(theme.font(10))
-                    .foregroundStyle(Color.orange.opacity(0.9))
+                    .foregroundStyle(theme.warning.opacity(0.9))
                     .fixedSize(horizontal: false, vertical: true)
             }
             if player.currentTrackID != nil {
@@ -100,10 +100,10 @@ struct SoundCloudSearchView: View {
         }
         .padding(.horizontal, 10)
         .frame(height: 30)
-        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.white.opacity(0.06)))
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(theme.surface(0.06)))
         .overlay(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(searchFocused ? theme.accent.opacity(0.5) : Color.white.opacity(0.08))
+                .strokeBorder(searchFocused ? theme.accent.opacity(0.5) : theme.surface(0.08))
         )
     }
 
@@ -117,7 +117,7 @@ struct SoundCloudSearchView: View {
         case .failed(let message):
             Text(message)
                 .font(theme.font(11))
-                .foregroundStyle(Color.orange.opacity(0.9))
+                .foregroundStyle(theme.warning.opacity(0.9))
                 .fixedSize(horizontal: false, vertical: true)
         default:
             if service.results.isEmpty {
@@ -167,7 +167,7 @@ struct SoundCloudRow: View {
                         image.resizable().scaledToFill()
                     } else {
                         Rectangle()
-                            .fill(Color.white.opacity(0.08))
+                            .fill(theme.surface(0.08))
                             .overlay(
                                 Image(systemName: "music.note")
                                     .font(theme.font(11))
@@ -198,7 +198,7 @@ struct SoundCloudRow: View {
                         .foregroundStyle(theme.textSecondary)
                         .padding(.horizontal, 5)
                         .padding(.vertical, 2)
-                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.15)))
+                        .overlay(Capsule().strokeBorder(theme.surface(0.15)))
                         .help("SoundCloud only allows a short preview of this track here")
                 }
                 if isPlaying {
@@ -215,7 +215,7 @@ struct SoundCloudRow: View {
             .padding(.vertical, 5)
             .background(
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(isCurrent ? theme.accent.opacity(0.12) : Color.white.opacity(hovering ? 0.05 : 0))
+                    .fill(isCurrent ? theme.accent.opacity(0.12) : theme.surface(hovering ? 0.05 : 0))
             )
             .contentShape(Rectangle())
         }
@@ -263,7 +263,7 @@ struct SoundCloudKeysForm: View {
             if let errorMessage {
                 Text(errorMessage)
                     .font(theme.font(10))
-                    .foregroundStyle(Color.orange.opacity(0.9))
+                    .foregroundStyle(theme.warning.opacity(0.9))
                     .fixedSize(horizontal: false, vertical: true)
             }
 
@@ -274,7 +274,7 @@ struct SoundCloudKeysForm: View {
                         onDone()
                     }
                     .buttonStyle(.plain)
-                    .foregroundStyle(Color.orange.opacity(0.9))
+                    .foregroundStyle(theme.warning.opacity(0.9))
                 }
                 Spacer()
                 Button("Cancel", action: onDone)
@@ -283,7 +283,7 @@ struct SoundCloudKeysForm: View {
                 Button(action: save) {
                     Text(isChecking ? "Checking…" : "Save")
                         .font(theme.font(11, .semibold))
-                        .foregroundStyle(Color.black)
+                        .foregroundStyle(theme.onAccent)
                         .padding(.horizontal, 14)
                         .frame(height: 24)
                         .background(Capsule().fill(theme.accent))
@@ -310,10 +310,10 @@ struct SoundCloudKeysForm: View {
                 .foregroundStyle(theme.textPrimary)
                 .padding(.horizontal, 10)
                 .frame(height: 28)
-                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.white.opacity(0.06)))
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(theme.surface(0.06)))
                 .overlay(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.08))
+                        .strokeBorder(theme.surface(0.08))
                 )
         }
     }
@@ -361,7 +361,7 @@ struct WebMusicPane<Accessory: View>: View {
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.08))
+                        .strokeBorder(theme.surface(0.08))
                 )
         }
     }

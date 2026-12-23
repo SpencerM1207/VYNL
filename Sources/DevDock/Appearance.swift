@@ -35,14 +35,48 @@ enum HexColor {
 }
 
 /// Colors and font for every view, passed down through the SwiftUI environment so a change in
-/// the Appearance tab restyles everything at once.
-struct DevDockTheme {
+/// the Appearance tab restyles everything at once. For the minimal palettes every token below
+/// equals the literal it replaced, so they look exactly as before.
+struct DevDockTheme: Equatable {
     var accentHex: String
     var accent: Color
     var background: Color
     var text: Color
-    /// "system", "rounded", "serif", "monospaced", or an installed font family name.
+    /// "theme", "system", "rounded", "serif", "monospaced", or an installed font family name.
     var fontChoice: String
+
+    /// Which theme this is. `.minimal` for the six palettes.
+    var id: ThemeID = .minimal
+    /// Every styling choice; `.minimal` for the palettes.
+    var style: ThemeStyle = .minimal
+    /// The tuner themes' second color (stripes, rims, peaks). The accent for minimal.
+    var accent2: Color
+    /// Glows and halos. The accent for minimal.
+    var glow: Color
+    /// Text and marks drawn on an accent fill. Black for minimal.
+    var onAccent: Color = .black
+    /// The color faint washes are made of (tracks, idle buttons). White for minimal.
+    var surfaceBase: Color = .white
+    /// Level-meter colors, low to high.
+    var meter: [Color]
+    /// The backdrop gradient's stops.
+    var backdrop: [Color]
+    /// Chrome highlights and shadows, light to dark.
+    var chrome: [Color]
+    /// PostScript name of the display face; nil uses `font()`.
+    var displayFontName: String?
+    /// Body family and mono face for the "theme" font setting; nil uses the system fonts.
+    var bodyFamily: String?
+    var monoFontName: String?
+
+    // Hex forms for the record, which draws with Core Animation.
+    private var accent2Hex: String
+    private var glowHex: String
+    private var recordBodyHex: String?
+    private var meterHex: [String]
+    private var chromeHex: [String]
+
+    static let defaultChromeHex = ["#F7F9FB", "#9AA4AE", "#DDE3E8", "#6B747D"]
 
     static let standard = DevDockTheme(
         accentHex: AppearanceSettings.defaultAccent,
@@ -51,19 +85,100 @@ struct DevDockTheme {
         fontChoice: "system"
     )
 
+    /// A minimal palette.
     init(accentHex: String, backgroundHex: String, textHex: String, fontChoice: String) {
-        self.accentHex = HexColor.normalize(accentHex) ?? AppearanceSettings.defaultAccent
+        let accentNormalized = HexColor.normalize(accentHex) ?? AppearanceSettings.defaultAccent
+        self.accentHex = accentNormalized
         accent = HexColor.color(accentHex) ?? HexColor.color(AppearanceSettings.defaultAccent)!
         background = HexColor.color(backgroundHex) ?? HexColor.color(AppearanceSettings.defaultBackground)!
         text = HexColor.color(textHex) ?? .white
         self.fontChoice = fontChoice
+        accent2 = accent
+        glow = accent
+        meter = [accent]
+        backdrop = [background]
+        chrome = Self.defaultChromeHex.compactMap(HexColor.color)
+        accent2Hex = accentNormalized
+        glowHex = accentNormalized
+        meterHex = [accentNormalized]
+        chromeHex = Self.defaultChromeHex
+    }
+
+    /// A tuner theme, with the user's accent, background and text (which start as the theme's own).
+    init(definition: ThemeDefinition, accentHex: String, backgroundHex: String, textHex: String, fontChoice: String) {
+        self.init(accentHex: accentHex, backgroundHex: backgroundHex, textHex: textHex, fontChoice: fontChoice)
+        let palette = definition.palette
+        id = definition.id
+        style = definition.style
+        if let hex = palette.accent2.flatMap(HexColor.normalize) {
+            accent2Hex = hex
+            accent2 = HexColor.color(hex) ?? accent
+        }
+        if let hex = palette.glow.flatMap(HexColor.normalize) {
+            glowHex = hex
+            glow = HexColor.color(hex) ?? accent
+        }
+        if let color = palette.onAccent.flatMap(HexColor.color) {
+            onAccent = color
+        }
+        if let color = palette.surface.flatMap(HexColor.color) {
+            surfaceBase = color
+        }
+        recordBodyHex = palette.recordBody.flatMap(HexColor.normalize)
+        let meterNormalized = palette.meter.compactMap(HexColor.normalize)
+        if !meterNormalized.isEmpty {
+            meterHex = meterNormalized
+            meter = meterNormalized.compactMap(HexColor.color)
+        }
+        let backdropColors = palette.backdrop.compactMap(HexColor.color)
+        if !backdropColors.isEmpty {
+            backdrop = backdropColors
+        }
+        let chromeNormalized = palette.chrome.compactMap(HexColor.normalize)
+        if !chromeNormalized.isEmpty {
+            chromeHex = chromeNormalized
+            chrome = chromeNormalized.compactMap(HexColor.color)
+        }
+        displayFontName = FontResolver.isAvailable(definition.displayFont) ? definition.displayFont : nil
+        bodyFamily = FontResolver.isAvailable(definition.bodyFamily) ? definition.bodyFamily : nil
+        monoFontName = definition.monoFont.flatMap { FontResolver.isAvailable($0) ? $0 : nil }
     }
 
     var textPrimary: Color { text.opacity(0.92) }
     var textSecondary: Color { text.opacity(0.55) }
 
+    /// A faint wash: `Color.white.opacity(o)` for minimal.
+    func surface(_ opacity: Double) -> Color { surfaceBase.opacity(opacity) }
+
+    /// Warnings and invalid input.
+    var warning: Color { Color.orange }
+
+    var isMinimal: Bool { id == .minimal }
+
+    /// The color a style part asks for.
+    func tint(_ role: TintRole) -> Color {
+        switch role {
+        case .accent: return accent
+        case .accent2: return accent2
+        }
+    }
+
     var accentNS: NSColor {
         HexColor.nsColor(accentHex) ?? HexColor.nsColor(AppearanceSettings.defaultAccent)!
+    }
+
+    /// What the record draws.
+    var recordLook: RecordLook {
+        RecordLook(
+            style: style.record,
+            flourish: style.flourish,
+            accentHex: accentHex,
+            accent2Hex: accent2Hex,
+            glowHex: glowHex,
+            recordBodyHex: recordBodyHex,
+            meterHex: meterHex,
+            chromeHex: chromeHex
+        )
     }
 
     func font(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font {
@@ -72,6 +187,12 @@ struct DevDockTheme {
         case "rounded": return .system(size: size, weight: weight, design: .rounded)
         case "serif": return .system(size: size, weight: weight, design: .serif)
         case "monospaced": return .system(size: size, weight: weight, design: .monospaced)
+        case "theme":
+            // The tuner theme's body family; the system font for minimal or a missing family.
+            if let bodyFamily {
+                return Font.custom(bodyFamily, size: size).weight(weight)
+            }
+            return .system(size: size, weight: weight)
         default: return Font.custom(fontChoice, size: size).weight(weight)
         }
     }
@@ -82,9 +203,23 @@ struct DevDockTheme {
         switch fontChoice {
         case "system", "rounded", "serif", "monospaced":
             return .system(size: size, weight: weight, design: .monospaced)
+        case "theme":
+            if let monoFontName {
+                return Font.custom(monoFontName, size: size).weight(weight)
+            }
+            return .system(size: size, weight: weight, design: .monospaced)
         default:
             return Font.custom(fontChoice, size: size).weight(weight)
         }
+    }
+
+    /// Titles, tabs and headers: the theme's display face, or exactly `font()` for minimal (and
+    /// when the face isn't installed). Display faces carry their own weight.
+    func display(_ size: CGFloat, _ weight: Font.Weight = .regular) -> Font {
+        if let displayFontName {
+            return Font.custom(displayFontName, size: size)
+        }
+        return font(size, weight)
     }
 }
 
@@ -158,6 +293,10 @@ final class AppearanceSettings: ObservableObject {
     @Published var textHex: String {
         didSet { save(textHex, Keys.text) }
     }
+    /// The theme: `.minimal` (the palettes) or one of the tuner themes.
+    @Published var themeID: ThemeID {
+        didSet { save(themeID.rawValue, Keys.themeID) }
+    }
 
     private enum Keys {
         static let clear = "appearance.clearBackground"
@@ -167,6 +306,7 @@ final class AppearanceSettings: ObservableObject {
         static let accent = "appearance.accent"
         static let background = "appearance.background"
         static let text = "appearance.text"
+        static let themeID = "appearance.themeID"
     }
 
     init() {
@@ -178,16 +318,63 @@ final class AppearanceSettings: ObservableObject {
         accentHex = defaults.string(forKey: Keys.accent).flatMap(HexColor.normalize) ?? Self.defaultAccent
         backgroundHex = defaults.string(forKey: Keys.background).flatMap(HexColor.normalize) ?? Self.defaultBackground
         textHex = defaults.string(forKey: Keys.text).flatMap(HexColor.normalize) ?? Self.defaultText
+        // Missing or unknown means minimal.
+        themeID = defaults.string(forKey: Keys.themeID).flatMap(ThemeID.init(rawValue:)) ?? .minimal
+    }
+
+    /// The tuner theme in effect, if any.
+    var themeDefinition: ThemeDefinition? {
+        ThemeCatalog.definition(for: themeID)
     }
 
     var theme: DevDockTheme {
-        DevDockTheme(accentHex: accentHex, backgroundHex: backgroundHex, textHex: textHex, fontChoice: fontChoice)
+        if let definition = themeDefinition {
+            return DevDockTheme(
+                definition: definition,
+                accentHex: accentHex,
+                backgroundHex: backgroundHex,
+                textHex: textHex,
+                fontChoice: fontChoice
+            )
+        }
+        return DevDockTheme(accentHex: accentHex, backgroundHex: backgroundHex, textHex: textHex, fontChoice: fontChoice)
     }
 
+    /// A minimal palette. Leaves a tuner theme, so the "theme" font goes back to "system".
     func apply(_ preset: ThemePreset) {
+        themeID = .minimal
         accentHex = preset.accent
         backgroundHex = preset.background
         textHex = preset.text
+        if fontChoice == "theme" {
+            fontChoice = "system"
+        }
+    }
+
+    /// A tuner theme. Its colors go into the usual hex keys, so the Colors section still
+    /// fine-tunes them. The system font becomes the theme's font; a font Spencer picked stays.
+    /// Opacities are never touched.
+    func apply(_ definition: ThemeDefinition) {
+        themeID = definition.id
+        accentHex = definition.accent
+        backgroundHex = definition.background
+        textHex = definition.text
+        if fontChoice == "system" {
+            fontChoice = "theme"
+        }
+    }
+
+    /// True when the colors no longer match the theme's own (drives "Reset to theme colors").
+    func isModified(_ definition: ThemeDefinition) -> Bool {
+        HexColor.normalize(accentHex) != HexColor.normalize(definition.accent)
+            || HexColor.normalize(backgroundHex) != HexColor.normalize(definition.background)
+            || HexColor.normalize(textHex) != HexColor.normalize(definition.text)
+    }
+
+    func resetColors(to definition: ThemeDefinition) {
+        accentHex = definition.accent
+        backgroundHex = definition.background
+        textHex = definition.text
     }
 
     func restoreDefaults() {
