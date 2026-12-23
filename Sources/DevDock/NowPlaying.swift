@@ -1,5 +1,30 @@
 import AppKit
 import Combine
+import ImageIO
+
+/// Cover art for the records. Covers arrive at 640 to 1200+ px (1.6 to 6 MB once decoded, for
+/// each record that shows one), but the largest label is about 50 pt. Decodes a copy at most
+/// 512 px on a side, right away, so the work stays on the calling thread (off the main thread
+/// for downloads and the adapter). Any thread.
+enum ArtworkDecoder {
+    static let maxPixelSize = 512
+
+    static func image(from data: Data) -> NSImage? {
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+        ]
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        else {
+            // A format ImageIO can't thumbnail: let AppKit try.
+            return NSImage(data: data)
+        }
+        return NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
+    }
+}
 
 /// What's playing right now, from whichever app owns macOS Now Playing.
 struct NowPlayingInfo {

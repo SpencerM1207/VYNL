@@ -59,7 +59,7 @@ final class DockController: NSObject {
         // sometimes pinned it to one desktop, so it opened invisibly everywhere else.
         playerPanel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .ignoresCycle]
 
-        let record = CollapsedRecordView(nowPlaying: store.nowPlaying, appearance: store.appearance)
+        let record = CollapsedRecordView(nowPlaying: store.nowPlaying, appearance: store.appearance, dock: store.dock)
         let recordHost = FirstMouseHostingView(rootView: ThemedRoot(appearance: store.appearance, content: record))
         recordHost.sizingOptions = []
         recordPanel.contentView = recordHost

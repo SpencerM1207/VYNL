@@ -215,7 +215,7 @@ final class MediaRemoteAdapter {
         var artwork = ArtworkChange.unchanged
         if let base64 = payload["artworkData"] as? String {
             if let data = Data(base64Encoded: base64, options: .ignoreUnknownCharacters),
-               let image = NSImage(data: data) {
+               let image = ArtworkDecoder.image(from: data) {
                 artwork = .image(image)
             }
         } else if payload["artworkData"] is NSNull || !isDiff {

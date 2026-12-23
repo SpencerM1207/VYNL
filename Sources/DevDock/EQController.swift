@@ -102,13 +102,26 @@ final class EQController: ObservableObject {
     private var aliveListener: (device: AudioDeviceID, block: AudioObjectPropertyListenerBlock)?
     private var wakeObserver: NSObjectProtocol?
     private var lastFramesProcessed: UInt64 = 0
-    private var framesLastAdvanced = Date()
+    /// When the frame count stopped moving while sound was expected; nil while it moves or
+    /// while nothing should be playing.
+    private var stalledSince: Date?
     private var lastStallRebuild: Date?
+    /// Stall rebuilds in a row that didn't get frames moving again; each one doubles the wait.
+    private var fruitlessStallRebuilds = 0
+    /// True after the IO was stopped for being idle; the aggregate waits in tap auto-start and
+    /// the frame count stands still until an app plays. Cleared when frames move again.
+    private var isIdleArmed = false
+    /// The last answer from AudioDevices.anyOtherProcessRunningOutput (about 8 ms a call).
+    private var otherOutputCache: (running: Bool, at: Date)?
 
     private static let maxAutoRearms = 2
     private static let rebuildDelay: TimeInterval = 1.0
     private static let stallTimeout: TimeInterval = 3
     private static let minStallRebuildInterval: TimeInterval = 30
+    private static let maxStallRebuildInterval: TimeInterval = 600
+    /// Input silence (with nothing playing) after which the IO is stopped until an app plays.
+    private static let idleRearmSilence: TimeInterval = 30
+    private static let otherOutputCheckInterval: TimeInterval = 10
 
     private enum Keys {
         static let preset = "eqPreset"
@@ -262,8 +275,7 @@ final class EQController: ObservableObject {
             statusMessage = nil
             startedAt = Date()
             engineHeardAudio = false
-            lastFramesProcessed = 0
-            framesLastAdvanced = Date()
+            resetIdleState()
             watchAlive(device)
             startHealthTimer()
             return true
@@ -413,6 +425,7 @@ final class EQController: ObservableObject {
         let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             self?.healthTick()
         }
+        timer.tolerance = 0.3
         RunLoop.main.add(timer, forMode: .common)
         healthTimer = timer
     }
@@ -428,33 +441,99 @@ final class EQController: ObservableObject {
             return
         }
         guard let dsp = engine?.equalizer else { return }
+        let frames = dd_eq_frames_processed(dsp)
+        let advanced = frames != lastFramesProcessed
+        lastFramesProcessed = frames
+        if advanced {
+            stalledSince = nil
+            fruitlessStallRebuilds = 0
+            isIdleArmed = false
+        }
         if !engineHeardAudio {
             if dd_eq_has_heard_audio(dsp) != 0 {
                 engineHeardAudio = true
                 UserDefaults.standard.set(true, forKey: Keys.heardAudio)
-            } else {
+            } else if !isIdleArmed {
                 checkPermission(dsp)
                 if engine == nil { return }
             }
         }
-        checkForStall(dsp)
+        if advanced {
+            rearmIfIdle(dsp)
+        } else {
+            checkForStall()
+        }
     }
 
-    /// A running aggregate processes frames all the time, silence included. If the count stops
-    /// for a few seconds the device went away under it: rebuild (at most every 30 s).
-    private func checkForStall(_ dsp: OpaquePointer) {
-        let frames = dd_eq_frames_processed(dsp)
+    /// The aggregate starts its IO when an app plays (tap auto-start), so a frame count that
+    /// stands still is normal while nothing plays: from launch, and after rearmIfIdle. It's a
+    /// stall only if it stands still for a few seconds while sound is expected; then the device
+    /// probably went away under the engine. Rebuild, at most every 30 s, backing off while
+    /// rebuilds don't help (say an app is playing to some other device).
+    private func checkForStall() {
         let now = Date()
-        if frames != lastFramesProcessed {
-            lastFramesProcessed = frames
-            framesLastAdvanced = now
+        guard isMusicPlaying() || otherOutputRunning(maxAge: Self.otherOutputCheckInterval) else {
+            stalledSince = nil
             return
         }
-        guard now.timeIntervalSince(framesLastAdvanced) > Self.stallTimeout, pendingStart == nil else { return }
-        if let last = lastStallRebuild, now.timeIntervalSince(last) < Self.minStallRebuildInterval { return }
+        guard let since = stalledSince else {
+            stalledSince = now
+            return
+        }
+        guard now.timeIntervalSince(since) > Self.stallTimeout, pendingStart == nil else { return }
+        let wait = min(
+            Self.minStallRebuildInterval * pow(2, Double(min(fruitlessStallRebuilds, 5))),
+            Self.maxStallRebuildInterval
+        )
+        if let last = lastStallRebuild, now.timeIntervalSince(last) < wait { return }
         lastStallRebuild = now
-        framesLastAdvanced = now
+        stalledSince = nil
+        // Counted before the rebuild resets the engine state, so it survives into the next engine.
+        fruitlessStallRebuilds += 1
         scheduleRebuild(after: 0, reason: "stalled")
+    }
+
+    /// Once a tap's IO has run, Core Audio keeps it running after every app goes quiet, which
+    /// keeps coreaudiod at about 12% CPU and stops the Mac from idle-sleeping. After 30 s of
+    /// input silence with nothing playing anywhere, restart the IO so the aggregate goes back to
+    /// waiting for an app to play. The first moment of the next sound may be lost, as on the
+    /// first play after launch.
+    private func rearmIfIdle(_ dsp: OpaquePointer) {
+        guard dd_eq_silent_seconds(dsp) > Self.idleRearmSilence else {
+            // Ask Core Audio afresh the moment the silence next crosses the threshold.
+            otherOutputCache = nil
+            return
+        }
+        guard !isMusicPlaying(), !otherOutputRunning(maxAge: Self.otherOutputCheckInterval),
+              let engine, engine.rearm()
+        else { return }
+        // The count starts over, so the next re-arm needs another 30 s of silence with the IO
+        // running, and the permission check doesn't read the idle time as silence.
+        dd_eq_reset_silence(dsp)
+        lastFramesProcessed = dd_eq_frames_processed(dsp)
+        isIdleArmed = true
+        stalledSince = nil
+        otherOutputCache = nil
+        NSLog("VYNL: EQ idle: %@", "IO stopped until an app plays")
+    }
+
+    /// AudioDevices.anyOtherProcessRunningOutput, asked again only when the last answer is older
+    /// than maxAge.
+    private func otherOutputRunning(maxAge: TimeInterval) -> Bool {
+        let now = Date()
+        if let cache = otherOutputCache, now.timeIntervalSince(cache.at) < maxAge {
+            return cache.running
+        }
+        let running = AudioDevices.anyOtherProcessRunningOutput()
+        otherOutputCache = (running, now)
+        return running
+    }
+
+    private func resetIdleState() {
+        lastFramesProcessed = 0
+        stalledSince = nil
+        isIdleArmed = false
+        otherOutputCache = nil
     }
 
     // MARK: - Health listeners

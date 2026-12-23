@@ -82,6 +82,16 @@ final class SpectrumAnalyzer: ObservableObject {
         var valid: Bool
     }
     private var bands: [Band] = []
+    /// The narrow bands' Goertzel filters, 16 lanes at a time, so one pass over the block runs
+    /// them all.
+    private struct GoertzelGroup {
+        var bandIndices: [Int]
+        var coefficient: SIMD16<Double>
+        var cosOmega: SIMD16<Double>
+    }
+    private var goertzelGroups: [GoertzelGroup] = []
+    /// Per band, the narrow bands' power from the last Goertzel pass.
+    private var narrowPower: [Float]
     private var bandsSampleRate: Double = 0
     private var levels: [Float]
     private var peaks: [Float]
@@ -109,6 +119,7 @@ final class SpectrumAnalyzer: ObservableObject {
         vDSP_meanv(window, 1, &windowMean, vDSP_Length(n))
         normalizationDB = 20 * log10(Float(n) / 2) + 20 * log10(2 * windowMean)
         levels = Array(repeating: 0, count: Self.bandCount)
+        narrowPower = Array(repeating: 0, count: Self.bandCount)
         peaks = Array(repeating: 0, count: Self.bandCount)
         peakHeldUntil = Array(repeating: 0, count: Self.bandCount)
     }
@@ -190,9 +201,18 @@ final class SpectrumAnalyzer: ObservableObject {
         if let rate = fetchSamples() {
             if rate != bandsSampleRate {
                 bands = Self.makeBands(sampleRate: rate, fftSize: Self.fftSize)
+                goertzelGroups = Self.makeGoertzelGroups(bands)
                 bandsSampleRate = rate
             }
-            analyze(dt: dt, now: now)
+            var peak: Float = 0
+            vDSP_maxmgv(samples, 1, &peak, vDSP_Length(Self.fftSize))
+            if peak > 0 {
+                analyze(dt: dt, now: now)
+            } else {
+                // Digital silence (or a ring that stopped with the EQ's idle IO): every band's
+                // target is 0, which is all falling does.
+                fall(dt: dt, now: now)
+            }
         } else {
             fall(dt: dt, now: now)
         }
@@ -211,6 +231,7 @@ final class SpectrumAnalyzer: ObservableObject {
         // zrip packs Nyquist into imag[0]; bin 0 (DC) is skipped below anyway.
         imag[0] = 0
         vDSP_zvmags(&split, 1, power, 1, vDSP_Length(half))
+        runGoertzel()
 
         for i in 0..<Self.bandCount {
             let band = bands[i]
@@ -226,7 +247,7 @@ final class SpectrumAnalyzer: ObservableObject {
                     }
                     p /= 1.5 // the Hann window's noise bandwidth, in bins
                 } else {
-                    p = goertzelPower(band)
+                    p = narrowPower[i]
                 }
                 let db = 10 * log10(max(p, 1e-20)) - normalizationDB
                 target = min(max((db - Self.floorDB) / Self.rangeDB, 0), 1)
@@ -235,18 +256,38 @@ final class SpectrumAnalyzer: ObservableObject {
         }
     }
 
-    /// The windowed block's power exactly at a narrow band's centre, scaled like zrip's bins.
-    private func goertzelPower(_ band: Band) -> Float {
-        let coefficient = band.goertzelCoefficient
-        var s1 = 0.0
-        var s2 = 0.0
-        for i in 0..<Self.fftSize {
-            let s0 = Double(windowed[i]) + coefficient * s1 - s2
-            s2 = s1
-            s1 = s0
+    /// The windowed block's power exactly at each narrow band's centre, scaled like zrip's bins,
+    /// into narrowPower. Each lane runs the same arithmetic a one-band loop would.
+    private func runGoertzel() {
+        let n = Self.fftSize
+        for group in goertzelGroups {
+            let coefficient = group.coefficient
+            var s1 = SIMD16<Double>(repeating: 0)
+            var s2 = SIMD16<Double>(repeating: 0)
+            for i in 0..<n {
+                let s0 = SIMD16<Double>(repeating: Double(windowed[i])) + coefficient * s1 - s2
+                s2 = s1
+                s1 = s0
+            }
+            let magnitudeSquared = s1 * s1 + s2 * s2 - 2 * group.cosOmega * s1 * s2
+            for (lane, band) in group.bandIndices.enumerated() {
+                narrowPower[band] = Float(4 * max(magnitudeSquared[lane], 0))
+            }
         }
-        let magnitudeSquared = s1 * s1 + s2 * s2 - 2 * band.cosOmega * s1 * s2
-        return Float(4 * max(magnitudeSquared, 0))
+    }
+
+    private static func makeGoertzelGroups(_ bands: [Band]) -> [GoertzelGroup] {
+        let narrow = bands.indices.filter { bands[$0].valid && !bands[$0].wide }
+        return stride(from: 0, to: narrow.count, by: 16).map { start in
+            let indices = Array(narrow[start..<min(start + 16, narrow.count)])
+            var coefficient = SIMD16<Double>(repeating: 0)
+            var cosOmega = SIMD16<Double>(repeating: 0)
+            for (lane, band) in indices.enumerated() {
+                coefficient[lane] = bands[band].goertzelCoefficient
+                cosOmega[lane] = bands[band].cosOmega
+            }
+            return GoertzelGroup(bandIndices: indices, coefficient: coefficient, cosOmega: cosOmega)
+        }
     }
 
     private func fall(dt: Float, now: CFTimeInterval) {

@@ -80,6 +80,21 @@ final class ProcessTapEngine {
         dd_eq_set_output_enabled(equalizer, enabled ? 1 : 0)
     }
 
+    /// Stops the IO and starts it again. Once a tap's IO has run, Core Audio keeps it running
+    /// (and coreaudiod busy, and idle sleep blocked) even after every app goes quiet; restarting
+    /// it puts the aggregate back in tap auto-start, so it sleeps until an app plays again.
+    /// Returns false if the IO couldn't be started again.
+    @discardableResult
+    func rearm() -> Bool {
+        guard let ioProcID, aggregateID != AudioDevices.unknown else { return false }
+        AudioDeviceStop(aggregateID, ioProcID)
+        let status = AudioDeviceStart(aggregateID, ioProcID)
+        if status != 0 {
+            NSLog("VYNL: EQ re-arm failed: %d", status)
+        }
+        return status == 0
+    }
+
     /// Safe to call more than once. Other apps' audio is unmuted as soon as the tap is gone.
     func stop() {
         removeRateListener()

@@ -355,7 +355,7 @@ final class MusicAppBridge: NSObject {
             switch result {
             case .success(let artwork):
                 self.scriptSucceeded()
-                image = artwork.data.flatMap { NSImage(data: $0) }
+                image = artwork.data.flatMap { ArtworkDecoder.image(from: $0) }
                 if let id = artwork.trackID, !id.isEmpty {
                     imageTrackID = id
                 }

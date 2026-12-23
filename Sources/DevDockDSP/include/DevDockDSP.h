@@ -65,6 +65,9 @@ int dd_eq_copy_recent(DDEqualizer *eq, float *dest, int count);
 /// Main thread. Seconds of unbroken silence on the input, for the permission watchdog.
 double dd_eq_silent_seconds(DDEqualizer *eq);
 
+/// Main thread. Starts the silence count over, for when the IO was stopped on purpose.
+void dd_eq_reset_silence(DDEqualizer *eq);
+
 /// Main thread. 1 once any non-silent input has arrived, else 0.
 int dd_eq_has_heard_audio(DDEqualizer *eq);
 

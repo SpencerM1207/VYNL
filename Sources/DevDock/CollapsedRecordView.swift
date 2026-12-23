@@ -4,6 +4,8 @@ import SwiftUI
 struct CollapsedRecordView: View {
     @ObservedObject var nowPlaying: NowPlayingService
     @ObservedObject var appearance: AppearanceSettings
+    /// The record's panel is ordered out while the player is expanded.
+    @ObservedObject var dock: DockModel
     @Environment(\.theme) private var theme
 
     var body: some View {
@@ -13,7 +15,7 @@ struct CollapsedRecordView: View {
             // but still there, so clicks between the ring and the record don't fall through.
             Circle()
                 .fill(appearance.clearBackground ? Color.black.opacity(0.02) : theme.background.opacity(0.45))
-            ProgressRing(info: info)
+            ProgressRing(info: info, isVisible: !dock.isExpanded)
                 .padding(1)
             RecordView(
                 artwork: info?.artwork,
@@ -33,13 +35,15 @@ struct CollapsedRecordView: View {
 }
 
 /// Song progress as a thin glowing ring (or the tuner theme's neon, gradient or tach ring),
-/// updated once a second.
+/// updated once a second while the song plays and the record is showing.
 struct ProgressRing: View {
     @Environment(\.theme) private var theme
     let info: NowPlayingInfo?
+    var isVisible = true
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { context in
+        let running = isVisible && info?.isPlaying == true
+        TimelineView(PlaybackSchedule(interval: 1, isRunning: running)) { context in
             let progress = Self.progress(of: info, at: context.date)
             switch theme.style.progressRing {
             case .thin:
@@ -82,6 +86,8 @@ struct ProgressRing: View {
                 TachRing(progress: progress)
             }
         }
+        // A new timeline whenever that flips, so its date is fresh when it starts again.
+        .id(running)
     }
 
     private static func progress(of info: NowPlayingInfo?, at date: Date) -> CGFloat {
@@ -128,6 +134,30 @@ private struct TachRing: View {
             var glowing = context
             glowing.addFilter(.shadow(color: glow.opacity(0.8), radius: 2.5))
             glowing.stroke(on, with: .color(lit), style: style)
+        }
+    }
+}
+
+/// A periodic schedule that can stand still: while `isRunning` is false it has a single entry,
+/// so a paused song or a hidden panel costs no timer wakeups. A paused song's position doesn't
+/// depend on the date, so the one entry draws it exactly.
+struct PlaybackSchedule: TimelineSchedule {
+    let interval: TimeInterval
+    let isRunning: Bool
+
+    func entries(from startDate: Date, mode: TimelineScheduleMode) -> Entries {
+        Entries(upcoming: startDate, interval: interval, isRunning: isRunning)
+    }
+
+    struct Entries: Sequence, IteratorProtocol {
+        var upcoming: Date?
+        let interval: TimeInterval
+        let isRunning: Bool
+
+        mutating func next() -> Date? {
+            guard let current = upcoming else { return nil }
+            upcoming = isRunning ? current.addingTimeInterval(interval) : nil
+            return current
         }
     }
 }

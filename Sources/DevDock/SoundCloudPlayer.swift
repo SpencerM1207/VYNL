@@ -12,7 +12,22 @@ final class SoundCloudPlayer: NSObject, ObservableObject {
     @Published private(set) var errorMessage: String?
 
     /// SoundCloud's mini player. Parked offscreen whenever the SoundCloud tab isn't showing.
-    let webView: WKWebView
+    /// Made on first use (the first play), so VYNL doesn't start three WebKit processes and load
+    /// the widget page at launch for something only used with SoundCloud API keys.
+    var webView: WKWebView {
+        if let existing = loadedWebView { return existing }
+        let configuration = WKWebViewConfiguration()
+        configuration.mediaTypesRequiringUserActionForPlayback = []
+        let view = WKWebView(frame: NSRect(x: 0, y: 0, width: 408, height: 20), configuration: configuration)
+        view.configuration.userContentController.add(ScriptMessageProxy(target: self), name: "devdock")
+        view.navigationDelegate = self
+        loadedWebView = view
+        loadPage()
+        WebViewParking.shared.park(view)
+        return view
+    }
+
+    private var loadedWebView: WKWebView?
 
     /// Pushes what's playing into NowPlayingService (set by PlayerStore).
     var onInfoChange: ((NowPlayingInfo?) -> Void)?
@@ -32,17 +47,6 @@ final class SoundCloudPlayer: NSObject, ObservableObject {
     private var pathMonitor: NWPathMonitor?
 
     private static let offlineMessage = "Couldn't reach SoundCloud. VYNL will try again when you're online."
-
-    override init() {
-        let configuration = WKWebViewConfiguration()
-        configuration.mediaTypesRequiringUserActionForPlayback = []
-        webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 408, height: 20), configuration: configuration)
-        super.init()
-        webView.configuration.userContentController.add(ScriptMessageProxy(target: self), name: "devdock")
-        webView.navigationDelegate = self
-        loadPage()
-        WebViewParking.shared.park(webView)
-    }
 
     // MARK: - Playback
 
@@ -142,7 +146,7 @@ final class SoundCloudPlayer: NSObject, ObservableObject {
     private func loadArtwork(_ url: URL?, for trackID: Int) {
         guard let url else { return }
         URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
-            let image = data.flatMap { NSImage(data: $0) }
+            let image = data.flatMap { ArtworkDecoder.image(from: $0) }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let self, let image, self.currentTrackID == trackID, var current = self.info else { return }
@@ -278,7 +282,9 @@ final class SoundCloudPlayer: NSObject, ObservableObject {
             return
         }
         pendingScripts.append(script)
-        if pageFailed {
+        if loadedWebView == nil {
+            _ = webView // makes the view and starts loading the page
+        } else if pageFailed {
             loadPage()
         }
     }

@@ -586,6 +586,27 @@ static void dd_run_band(DDEqualizer *eq, int k, int channels, int frames) {
         }
         eq->mid[k] = m;
         eq->cur[k] = c;
+    } else if (channels == 2) {
+        /* Stereo: both chains in one loop, so their dependency chains overlap. Same arithmetic,
+           same order per channel, so the output is bit for bit what the general loop gives. */
+        double l0 = eq->z[k][0][0], l1 = eq->z[k][0][1];
+        double r0 = eq->z[k][1][0], r1 = eq->z[k][1][1];
+        double *wl = eq->work[0], *wr = eq->work[1];
+        for (int n = 0; n < frames; n++) {
+            double xl = wl[n], xr = wr[n];
+            double yl = c.b0 * xl + l0;
+            double yr = c.b0 * xr + r0;
+            l0 = c.b1 * xl - c.a1 * yl + l1;
+            r0 = c.b1 * xr - c.a1 * yr + r1;
+            l1 = c.b2 * xl - c.a2 * yl;
+            r1 = c.b2 * xr - c.a2 * yr;
+            wl[n] = yl;
+            wr[n] = yr;
+        }
+        eq->z[k][0][0] = l0;
+        eq->z[k][0][1] = l1;
+        eq->z[k][1][0] = r0;
+        eq->z[k][1][1] = r1;
     } else {
         for (int ch = 0; ch < channels; ch++) {
             double z0 = eq->z[k][ch][0];
@@ -659,6 +680,63 @@ static void dd_note_input(DDEqualizer *eq, float peak, UInt32 frames) {
     }
 }
 
+/* Silent fast path. When the input is digital silence and nothing inside is still moving (no
+   glide, no fade under way, filter state zero, limiter idle, and the delay frames this buffer
+   will read are zero), the full path would output zeros and change nothing but positions and
+   counters. Do just that. The output was already silenced. Returns 1 if it handled the buffer. */
+static int dd_try_silent(DDEqualizer *eq, const DDChannelMap *in, int S, UInt32 frames,
+                         float targetFade) {
+    if (eq->smoothing || eq->fade != (double)targetFade || eq->reqBelow != 0 || eq->holdBelow != 0
+        || eq->gPrev != 1.0) {
+        return 0;
+    }
+    for (int k = 0; k < DD_EQ_BANDS; k++) {
+        for (int c = 0; c < S; c++) {
+            if (eq->z[k][c][0] != 0.0 || eq->z[k][c][1] != 0.0) return 0;
+        }
+    }
+    for (int c = 0; c < in->channels; c++) {
+        const float *p = in->ptr[c];
+        const UInt32 s = in->stride[c];
+        for (UInt32 n = 0; n < frames; n++) {
+            if (p[n * s] != 0.0f) return 0;
+        }
+    }
+    const unsigned M = DD_LIM_RING - 1u;
+    const unsigned L = (unsigned)eq->target.limL;
+    const unsigned pos = eq->limPos;
+    for (int c = 0; c < S; c++) {
+        const float *line = eq->delay[c];
+        for (unsigned i = 1; i <= L; i++) {
+            if (line[(pos - i) & M] != 0.0f) return 0;
+        }
+    }
+
+    /* What the full path leaves behind: zeros written to the delay line, unity requests in the
+       limiter's rings, and zeros in the analyzer ring. Older ring slots are overwritten anyway,
+       so a long buffer only needs its newest ring's worth. */
+    const unsigned span = frames < DD_LIM_RING ? (unsigned)frames : DD_LIM_RING;
+    const unsigned from = pos + (unsigned)frames - span;
+    for (unsigned i = 0; i < span; i++) {
+        unsigned p = (from + i) & M;
+        eq->reqRing[p] = 1.0f;
+        eq->holdRing[p] = 1.0f;
+        for (int c = 0; c < S; c++) eq->delay[c][p] = 0.0f;
+    }
+    eq->limPos = pos + (unsigned)frames;
+    eq->boxSum = (double)eq->target.limL;
+    eq->sinceResum = 0;
+
+    unsigned write = atomic_load_explicit(&eq->ringWrite, memory_order_relaxed);
+    const unsigned ringSpan = frames < DD_RING_SIZE ? (unsigned)frames : DD_RING_SIZE;
+    const unsigned ringFrom = write + (unsigned)frames - ringSpan;
+    for (unsigned i = 0; i < ringSpan; i++) eq->ring[(ringFrom + i) & (DD_RING_SIZE - 1u)] = 0.0f;
+    atomic_store_explicit(&eq->ringWrite, write + (unsigned)frames, memory_order_release);
+    atomic_fetch_add_explicit(&eq->framesProcessed, (unsigned long long)frames, memory_order_relaxed);
+    dd_note_input(eq, 0.0f, frames);
+    return 1;
+}
+
 void dd_eq_process(DDEqualizer *eq, const AudioBufferList *input, int firstInputBuffer,
                    AudioBufferList *output) {
     if (eq == NULL || output == NULL) return;
@@ -690,13 +768,15 @@ void dd_eq_process(DDEqualizer *eq, const AudioBufferList *input, int firstInput
     const int duplicate = in.channels == 1 && P == 2; /* one state set, copied to both outputs */
     const int S = duplicate ? 1 : P;                  /* channels with their own filter state */
 
+    const float targetFade = atomic_load_explicit(&eq->outputEnabled, memory_order_acquire) ? 1.0f : 0.0f;
+    if (dd_try_silent(eq, &in, S, frames, targetFade)) return;
+
     int needed[DD_EQ_BANDS];
     for (int k = 0; k < DD_EQ_BANDS; k++) needed[k] = dd_band_needed(eq, k, S);
 
     const DDSnapshot *t = &eq->target;
     const int L = t->limL;
     const unsigned M = DD_LIM_RING - 1u;
-    const float targetFade = atomic_load_explicit(&eq->outputEnabled, memory_order_acquire) ? 1.0f : 0.0f;
     unsigned write = atomic_load_explicit(&eq->ringWrite, memory_order_relaxed);
     const unsigned ringStart = write;
     float peak = 0.0f;
@@ -948,6 +1028,11 @@ double dd_eq_silent_seconds(DDEqualizer *eq) {
     if (eq == NULL) return 0.0;
     unsigned long long frames = atomic_load_explicit(&eq->silentFrames, memory_order_relaxed);
     return (double)frames / eq->sampleRate;
+}
+
+void dd_eq_reset_silence(DDEqualizer *eq) {
+    if (eq == NULL) return;
+    atomic_store_explicit(&eq->silentFrames, 0ull, memory_order_relaxed);
 }
 
 int dd_eq_has_heard_audio(DDEqualizer *eq) {

@@ -225,7 +225,7 @@ final class SpotifyBridge: NSObject {
         if let failedArtwork, failedArtwork.url == urlString, Date() < failedArtwork.retryAt { return }
         pendingArtworkURL = urlString
         URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
-            let image = data.flatMap { NSImage(data: $0) }
+            let image = data.flatMap { ArtworkDecoder.image(from: $0) }
             DispatchQueue.main.async {
                 guard let self, self.pendingArtworkURL == urlString else { return }
                 self.pendingArtworkURL = nil

@@ -219,7 +219,7 @@ struct ExpandedPlayerView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .frame(height: 118)
             }
-            SeekBar(nowPlaying: nowPlaying)
+            SeekBar(nowPlaying: nowPlaying, isVisible: dock.isExpanded)
         }
     }
 
@@ -366,12 +366,17 @@ struct TransportControls: View {
 struct SeekBar: View {
     @Environment(\.theme) private var theme
     @ObservedObject var nowPlaying: NowPlayingService
+    /// False while the player is collapsed (its panel is ordered out, but SwiftUI keeps it).
+    let isVisible: Bool
     /// Where the knob is being dragged. GestureState resets itself if the drag is cancelled
     /// (the bar disables or the panel hides mid-drag), so the knob never stays frozen.
     @GestureState private var dragFraction: Double?
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 0.5)) { context in
+        // Ticks only while the time can move and someone can see it. A new timeline (the id)
+        // whenever that flips, so its date is fresh when it starts again.
+        let running = isVisible && nowPlaying.info?.isPlaying == true
+        TimelineView(PlaybackSchedule(interval: 0.5, isRunning: running)) { context in
             let info = nowPlaying.info
             let duration = info?.duration ?? 0
             let elapsed = info?.currentElapsed(at: context.date) ?? 0
@@ -408,5 +413,6 @@ struct SeekBar: View {
             }
             .disabled(duration <= 0)
         }
+        .id(running)
     }
 }
