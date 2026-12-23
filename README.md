@@ -112,15 +112,21 @@ scripts/build-and-log.sh
 - **Lyrics:** shown beside Now Playing. The mic button or Settings turns them on and off; Settings also picks the side. The timer button fixes the timing: tap the line you're hearing, or nudge earlier/later.
 - **Music tab:** pick Spotify, SoundCloud or Apple Music at the top. Spotify and SoundCloud open their websites right in the player (sign in once). Apple Music searches your library and the Apple Music catalog: library songs play in the Music app, catalog songs open there.
 - **Follow one app:** click the source tag under the song title (or Settings > Now Playing > Follow) and pick Spotify, SoundCloud or Apple Music. The player, controls and lyrics then stay on that app even if something else is playing. Auto shows whatever's playing.
-- **Settings:** the gear icon. Open at login, which app to follow, lyrics, theme, clear background, opacity, font, and colors. Themes include the minimal palettes and six tuner-style looks with their own records, spectrum and backgrounds. The eyedropper next to each color picks one from anywhere on screen, like your wallpaper.
+- **Settings:** the gear icon. Open at login, which app to follow, lyrics, theme, clear background, opacity, font, and colors. The eyedropper next to each color picks one from anywhere on screen, like your wallpaper.
+- **Themes:** Settings > Theme. **Minimal** holds the plain palettes (Mint, Tokyo Night, Catppuccin, Rosé Pine, Gruvbox, Nord). **Tuner** holds six car-show looks: Underglow, Flame Job, Candy Import, Chrome Night, Bass Boat and Carbon Drift. Each tuner theme has its own record, spectrum, EQ curve and knobs, background, buttons and seek bar. You can still change a theme's colors under Colors; "Reset to theme colors" puts them back. Font > Theme font uses the theme's own font. Decorative motion (glows, flicker, the bass-following subwoofer) pauses with Reduce Motion or Low Power Mode on.
 - **Sound output:** click the speaker tag under the song title to switch between speakers and headphones. The EQ remembers a separate preset for each output.
-- **EQ:** Default (the first preset button, or the switch off) is your Mac's own sound with nothing in between. Any other preset runs the system-wide EQ.
-- **Seek:** drag the progress bar, or click a lyric line. **EQ band:** drag a knob, double-click to reset it to 0 dB.
+- **EQ:**
+  - **Default** (the first preset button, or the switch off) is your Mac's own sound with nothing in between: VYNL doesn't touch the audio at all. An output you haven't used with VYNL before starts on Default.
+  - **Any other preset** runs the system-wide EQ. The switch turns it back on with that output's last preset.
+  - **Precision:** drag a band's knob to set it in 0.1 dB steps. Hold Option while dragging for fine control. The knob clicks into place at 0 dB, shows its value while you drag or hover, and double-click resets it. Dragging a band switches to Custom.
+  - **What you see is what you hear:** the curve is the EQ's real response. When boosts would clip, VYNL lowers the level and shows "Preamp −x dB". Bands your output can't play at its current sample rate are dimmed.
+  - **Spectrum on Default:** turn on Settings > Now Playing > Live spectrum on Default to keep the spectrum moving. It only listens; what you hear doesn't change.
+- **Seek:** drag the progress bar, or click a lyric line.
 - **Menu:** right-click the record, or click the menu bar icon. Quit is there.
 
 ## Permissions (asked once)
 
-- **System Audio Recording:** asked the first time you pick an EQ preset other than Default, or when VYNL listens to a song to write down its lyrics. While the EQ is on, every app's sound goes through VYNL. If no sound ever comes through after you turn it on, the EQ turns itself off so your Mac is never left silent. Quiet parts of songs don't trigger this. Re-allow it under System Settings > Privacy & Security > Screen & System Audio Recording.
+- **System Audio Recording:** asked the first time you pick an EQ preset other than Default, or when VYNL listens to a song to write down its lyrics. While the EQ is on, every app's sound goes through VYNL. If no sound ever comes through after you turn it on, the EQ pauses itself so your Mac is never left silent, and tries again the next time music plays. Quiet parts of songs don't trigger this. Re-allow it under System Settings > Privacy & Security > Screen & System Audio Recording.
 - **Speech Recognition:** asked the first time VYNL writes down lyrics for a song that isn't in the lyrics database. It runs on your Mac.
 - **Automation (Spotify, Music):** asked when you set VYNL to follow Spotify or Apple Music, search your Music library, or if the Now Playing helper is missing and VYNL falls back to controlling Spotify directly. Change it under System Settings > Privacy & Security > Automation.
 

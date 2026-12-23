@@ -1,5 +1,33 @@
 # Changelog
 
+## Unreleased
+
+### New
+- **Default EQ setting:** the first preset button is now Default, your Mac's own sound with nothing in between. VYNL doesn't touch the audio at all on Default, and the System Audio Recording prompt only appears once you pick another preset. Each output remembers whether it's on Default or a preset.
+- **Tuner themes:** Settings > Theme has six new looks next to the minimal palettes: Underglow, Flame Job, Candy Import, Chrome Night, Bass Boat and Carbon Drift. Each one changes the record, spectrum, EQ curve and knobs, background, buttons, seek bar and border. The minimal palettes look exactly as before.
+- **Theme font and color reset:** the Font menu has a "Theme font" option, and "Reset to theme colors" appears after you change a theme's colors.
+- **Finer EQ controls:** sliders move in 0.1 dB steps, hold Option for fine adjustment, click into place at 0 dB, show their value while you drag or hover, and reset with a double-click. VoiceOver can adjust them too.
+- **Live spectrum on Default:** Settings > Now Playing can keep the spectrum moving on Default. It only listens and doesn't change what you hear.
+
+### Changed
+- **More accurate EQ:** the sound now follows the sliders closely (within about half a dB at each band), and the curve shows what the EQ really does. VYNL lowers the level automatically so boosts don't clip, and shows "Preamp" when it does. Bands a device can't play at its sample rate are dimmed.
+- **Cleaner sound:** a transparent limiter replaces the old soft clipper, preset changes no longer click, and with every band at 0 dB the sound passes through untouched.
+- **Lower CPU and memory:** the EQ goes idle when nothing is playing, so the Mac can sleep again and Core Audio stops using CPU. The audio code and the spectrum are faster, timers stop when they aren't on screen, the SoundCloud player loads on first play, and cover art is decoded at a smaller size.
+- **Reduce Motion and Low Power Mode:** decorative theme motion pauses with either one on. Reduce Motion also stops the record spinning.
+- **AppleScript off the main thread:** Spotify and Music commands no longer freeze the player when an app is slow to answer.
+
+### Fixed
+- **EQ rebuilding while idle:** the EQ no longer tears itself down and rebuilds every half minute when nothing plays.
+- **EQ after sleep or a Core Audio restart:** the EQ rebuilds itself after wake, a lost output device, a sample-rate change or a Core Audio restart. If no sound comes through, it pauses and tries again next time music plays instead of switching off.
+- **Wrong source label:** VYNL's own SoundCloud player is no longer labeled as Spotify on the web, and Follow Spotify no longer shows a SoundCloud song.
+- **Player focus:** sign-in popups and the eyedropper no longer close the player, Esc stays with web pages, and a record drag cut short still snaps and saves.
+- **Record after a display change:** the record stays on its own display.
+- **Seek bar:** dragging uses the current song's length.
+- **Lyrics:** failed lookups are retried (on a timer, when the network comes back, and after wake) instead of being remembered as missing.
+- **Transcription:** pausing the music keeps the lines heard so far on screen, and the capture recovers after an output change, wake or stall.
+- **SoundCloud:** the player waits for the SoundCloud API, reloads when you're back online, recovers from a crashed web page, and the sign-in popup opens on the player's screen.
+- **Quitting:** quitting from Terminal (`pkill VYNL`) now cleans up the EQ and the Now Playing helper.
+
 ## 0.6.1 (Nov 17, 2026)
 
 ### Fixed
